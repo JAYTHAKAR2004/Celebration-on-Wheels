@@ -1,8 +1,33 @@
-import { motion } from 'framer-motion';
-import { ArrowRight, Check, Palette, Sparkles } from 'lucide-react';
+import { lazy, Suspense, useEffect, useState } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
+import { ArrowRight, Box, Check, Palette, RotateCcw, Sparkles } from 'lucide-react';
 import { CAR_COLORS, OCCASIONS, getOccasionConfig, getPackageConfig } from '../../config/pricing';
 import { formatINR } from '../../lib/pricing';
-import type { CarColorOption, CarType, OccasionId, PackageTier } from '../../types/booking';
+import type {
+  CameraPreset,
+  CarColorOption,
+  CarType,
+  OccasionId,
+  PackageTier,
+} from '../../types/booking';
+import { CAMERA_PRESETS } from './models/modelConfig';
+
+const LazyCarCanvas = lazy(() =>
+  import('./CarCanvas').then((m) => ({ default: m.CarCanvas }))
+);
+
+function isWebGLSupported(): boolean {
+  if (typeof window === 'undefined') return false;
+  try {
+    const canvas = document.createElement('canvas');
+    return Boolean(
+      window.WebGLRenderingContext &&
+        (canvas.getContext('webgl2') || canvas.getContext('webgl'))
+    );
+  } catch {
+    return false;
+  }
+}
 
 interface CarStudioProps {
   carType: CarType;
@@ -382,9 +407,38 @@ export function CarStudio({
   onPackageTierChange,
   onProceedToBook,
 }: CarStudioProps) {
+  const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
+  const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
+  const [webglAvailable, setWebglAvailable] = useState(true);
+  const reducedMotion = Boolean(useReducedMotion());
+
+  useEffect(() => {
+    const supported = isWebGLSupported();
+    setWebglAvailable(supported);
+    if (!supported) setViewMode('2d');
+  }, []);
+
   const occasionCfg = getOccasionConfig(occasion);
   const packageCfg = getPackageConfig(occasion, packageTier);
   const price = packageCfg.prices[carType];
+
+  const fallback2D = (
+    <div className="relative px-4 py-8 md:px-8 md:py-12 bg-gradient-to-b from-[#131315] to-[#0B0B0B]">
+      <motion.div
+        key={`${carType}-${occasion}-${packageTier}-${carColor.hex}`}
+        initial={reducedMotion ? false : { opacity: 0.75, scale: 0.99 }}
+        animate={{ opacity: 1, scale: 1 }}
+        transition={{ duration: 0.35, ease: 'easeOut' }}
+      >
+        <StudioVehicleIllustration
+          carType={carType}
+          colorHex={carColor.hex}
+          occasion={occasion}
+          packageTier={packageTier}
+        />
+      </motion.div>
+    </div>
+  );
 
   return (
     <section
@@ -412,7 +466,7 @@ export function CarStudio({
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
           {/* Left: Studio Viewport */}
           <div className="lg:col-span-7 bg-[#151515] border border-white/10 rounded-xl overflow-hidden">
-            <div className="flex items-center justify-between px-5 py-3.5 border-b border-white/10 bg-[#111111]">
+            <div className="flex flex-wrap items-center justify-between gap-3 px-5 py-3.5 border-b border-white/10 bg-[#111111]">
               <div className="flex items-center gap-2.5">
                 <span className="h-2 w-2 rounded-full bg-[#C7A56B]" />
                 <span className="font-mono-tech text-xs uppercase tracking-widest text-[#F5F1E9]">
@@ -420,26 +474,76 @@ export function CarStudio({
                   {carColor.name}
                 </span>
               </div>
-              <span className="font-mono-tech text-[11px] uppercase tracking-wider text-[#858585]">
-                Studio Preview
-              </span>
+              <div className="flex items-center gap-2">
+                {webglAvailable && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setViewMode((m) => (m === '3d' ? '2d' : '3d'))
+                    }
+                    className="px-2.5 py-1 rounded border border-white/15 text-[11px] font-mono-tech uppercase text-[#C7A56B] hover:border-[#C7A56B] inline-flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <Box className="h-3 w-3" />
+                    <span>{viewMode === '3d' ? '2D View' : '3D Studio'}</span>
+                  </button>
+                )}
+              </div>
             </div>
 
-            <div className="relative px-4 py-8 md:px-8 md:py-12 bg-gradient-to-b from-[#131315] to-[#0B0B0B]">
-              <motion.div
-                key={`${carType}-${occasion}-${packageTier}-${carColor.hex}`}
-                initial={{ opacity: 0.75, scale: 0.99 }}
-                animate={{ opacity: 1, scale: 1 }}
-                transition={{ duration: 0.35, ease: 'easeOut' }}
-              >
-                <StudioVehicleIllustration
-                  carType={carType}
-                  colorHex={carColor.hex}
-                  occasion={occasion}
-                  packageTier={packageTier}
-                />
-              </motion.div>
-            </div>
+            {viewMode === '3d' && webglAvailable ? (
+              <div>
+                <Suspense
+                  fallback={
+                    <div className="h-[360px] md:h-[440px] flex items-center justify-center bg-[#0E0E10] text-xs font-mono-tech uppercase tracking-widest text-[#C7A56B]">
+                      Loading 3D Showroom...
+                    </div>
+                  }
+                >
+                  <LazyCarCanvas
+                    carType={carType}
+                    carColor={carColor}
+                    occasion={occasion}
+                    packageTier={packageTier}
+                    cameraPreset={cameraPreset}
+                    reducedMotion={reducedMotion}
+                    fallback={fallback2D}
+                  />
+                </Suspense>
+
+                {/* Camera Angle Controls */}
+                <div className="px-5 py-3 bg-[#101012] border-t border-white/10 flex flex-wrap items-center justify-between gap-2">
+                  <span className="text-[11px] text-[#858585]">
+                    Drag to rotate · Pinch/scroll to zoom
+                  </span>
+                  <div className="flex flex-wrap items-center gap-1.5">
+                    {(Object.keys(CAMERA_PRESETS) as CameraPreset[]).map((key) => (
+                      <button
+                        key={key}
+                        type="button"
+                        onClick={() => setCameraPreset(key)}
+                        className={`px-2.5 py-1 rounded text-[11px] font-mono-tech uppercase transition-colors cursor-pointer ${
+                          cameraPreset === key
+                            ? 'bg-[#C7A56B] text-[#0B0B0B] font-semibold'
+                            : 'bg-[#151515] text-[#858585] border border-white/10 hover:text-[#F5F1E9]'
+                        }`}
+                      >
+                        {CAMERA_PRESETS[key].label}
+                      </button>
+                    ))}
+                    <button
+                      type="button"
+                      onClick={() => setCameraPreset('hero')}
+                      title="Reset camera"
+                      className="p-1.5 rounded bg-[#151515] border border-white/10 text-[#858585] hover:text-[#C7A56B] cursor-pointer"
+                    >
+                      <RotateCcw className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              </div>
+            ) : (
+              fallback2D
+            )}
 
             {/* Live Selection Summary Strip */}
             <div className="px-6 py-4 bg-[#111111] border-t border-white/10 flex flex-wrap items-center justify-between gap-4">
