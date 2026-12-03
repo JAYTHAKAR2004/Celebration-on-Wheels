@@ -90,7 +90,7 @@ export const EXTERNAL_GLB_MODELS: Record<
   CarType,
   { enabled: boolean; url: string }
 > = {
-  sedan: { enabled: false, url: '/models/sedan.glb' },
-  suv: { enabled: false, url: '/models/suv.glb' },
+  sedan: { enabled: true, url: '/models/sedan.glb' },
+  suv: { enabled: true, url: '/models/suv.glb' },
 };
 

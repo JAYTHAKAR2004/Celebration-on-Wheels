@@ -1,11 +1,12 @@
-import { Component, Suspense, useEffect, useRef, type ReactNode } from 'react';
+import { Component, Suspense, useEffect, useRef, useState, type ReactNode } from 'react';
 import { Canvas, useFrame, useThree } from '@react-three/fiber';
 import { ContactShadows, Environment, Lightformer, OrbitControls } from '@react-three/drei';
 import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type { CameraPreset, CarColorOption, CarType, OccasionId, PackageTier } from '../../types/booking';
 import { CarDecorations } from './decorations/CarDecorations';
-import { CAMERA_PRESETS } from './models/modelConfig';
+import { GlbVehicleModel } from './models/GlbVehicleModel';
+import { CAMERA_PRESETS, EXTERNAL_GLB_MODELS } from './models/modelConfig';
 import { SedanModel } from './models/SedanModel';
 import { SuvModel } from './models/SuvModel';
 
@@ -139,7 +140,37 @@ function ShowroomScene({
 
       {/* Vehicle + Anchored Decorations */}
       <group position={[0, 0, 0]}>
-        {carType === 'suv' ? (
+        {EXTERNAL_GLB_MODELS[carType].enabled ? (
+          <WebGLErrorBoundary
+            fallback={
+              carType === 'suv' ? (
+                <SuvModel
+                  colorHex={carColor.hex}
+                  metalness={carColor.metalness}
+                  roughness={carColor.roughness}
+                  clearcoat={carColor.clearcoat}
+                />
+              ) : (
+                <SedanModel
+                  colorHex={carColor.hex}
+                  metalness={carColor.metalness}
+                  roughness={carColor.roughness}
+                  clearcoat={carColor.clearcoat}
+                />
+              )
+            }
+          >
+            <Suspense fallback={null}>
+              <GlbVehicleModel
+                url={EXTERNAL_GLB_MODELS[carType].url}
+                colorHex={carColor.hex}
+                metalness={carColor.metalness}
+                roughness={carColor.roughness}
+                clearcoat={carColor.clearcoat}
+              />
+            </Suspense>
+          </WebGLErrorBoundary>
+        ) : carType === 'suv' ? (
           <SuvModel
             colorHex={carColor.hex}
             metalness={carColor.metalness}
@@ -178,6 +209,7 @@ function ShowroomScene({
         scale={10}
         blur={1.9}
         far={3.5}
+        frames={1}
       />
 
       <OrbitControls
@@ -200,6 +232,12 @@ function ShowroomScene({
 }
 
 export function CarCanvas(props: CarCanvasProps & { fallback: ReactNode }) {
+  const [contextLost, setContextLost] = useState(false);
+
+  if (contextLost) {
+    return <>{props.fallback}</>;
+  }
+
   return (
     <WebGLErrorBoundary fallback={props.fallback}>
       <Suspense
@@ -212,10 +250,17 @@ export function CarCanvas(props: CarCanvasProps & { fallback: ReactNode }) {
         <div className="h-[360px] md:h-[440px] w-full cursor-grab active:cursor-grabbing">
           <Canvas
             shadows
-            dpr={[1, 2]}
+            dpr={[1, 1.5]}
+            gl={{ powerPreference: 'high-performance', antialias: true }}
             camera={{
               position: CAMERA_PRESETS[props.cameraPreset].position,
               fov: 38,
+            }}
+            onCreated={({ gl }) => {
+              gl.domElement.addEventListener('webglcontextlost', (e) => {
+                e.preventDefault();
+                setContextLost(true);
+              });
             }}
           >
             <ShowroomScene {...props} />

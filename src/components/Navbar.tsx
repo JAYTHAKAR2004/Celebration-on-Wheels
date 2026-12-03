@@ -50,16 +50,16 @@ export function Navbar({
       <div className="mx-auto max-w-7xl px-6 lg:px-10 flex items-center justify-between">
         {/* Brand Logo */}
         <a href="#home" className="flex items-center gap-3 group">
-          <div className="h-9 w-9 rounded-full border border-[#C7A56B]/60 flex items-center justify-center bg-[#151515] group-hover:border-[#C7A56B] transition-colors">
-            <span className="font-serif-display text-lg font-semibold text-[#C7A56B]">
-              C
-            </span>
-          </div>
+          <img
+            src="/logo.png"
+            alt={`${BRAND.name} logo`}
+            className="h-11 w-auto object-contain drop-shadow-[0_2px_10px_rgba(199,165,107,0.22)] transition-transform duration-300 group-hover:scale-105"
+          />
           <div>
-            <span className="block font-serif-display text-lg md:text-xl font-semibold tracking-wide text-[#F5F1E9] leading-none">
+            <span className="block font-serif-display text-xl md:text-2xl font-semibold tracking-wide text-[#F5F1E9] leading-none">
               {BRAND.name}
             </span>
-            <span className="block font-mono-tech text-[10px] uppercase tracking-[0.22em] text-[#858585] mt-1">
+            <span className="block font-mono-tech text-[10px] uppercase tracking-[0.22em] text-[#C7A56B] mt-1">
               Ahmedabad
             </span>
           </div>

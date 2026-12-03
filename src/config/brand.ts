@@ -1,5 +1,5 @@
 export const BRAND = {
-  name: 'Celebration on Wheels',
+  name: 'પ્રસંગ',
   city: 'Ahmedabad, Gujarat, India',
   tagline: 'Turning ordinary drives into extraordinary memories.',
   headline: 'Your car, ready for the moment.',

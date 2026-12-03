@@ -21,9 +21,16 @@ export function Footer({ onOpenAdmin, onOpenFeedback }: FooterProps) {
         <div className="mx-auto max-w-7xl px-6 lg:px-10">
           <div className="grid grid-cols-1 md:grid-cols-12 gap-10 pb-14 border-b border-white/10">
             <div className="md:col-span-5 space-y-4">
-              <h3 className="font-serif-display text-3xl font-semibold text-[#F5F1E9]">
-                {BRAND.name}
-              </h3>
+              <div className="flex items-center gap-4">
+                <img
+                  src="/logo.png"
+                  alt={`${BRAND.name} logo`}
+                  className="h-14 w-auto object-contain drop-shadow-[0_2px_12px_rgba(199,165,107,0.22)]"
+                />
+                <h3 className="font-serif-display text-3xl font-semibold text-[#F5F1E9]">
+                  {BRAND.name}
+                </h3>
+              </div>
               <p className="text-sm text-[#858585] max-w-sm leading-relaxed">
                 {BRAND.description}
               </p>
