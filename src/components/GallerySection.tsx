@@ -113,44 +113,37 @@ export function GallerySection() {
           </div>
         </div>
 
-        <motion.div layout className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
-          <AnimatePresence mode="popLayout">
-            {visibleItems.map((item) => (
-              <motion.figure
-                layout
-                key={item.id}
-                initial={{ opacity: 0, scale: 0.96 }}
-                animate={{ opacity: 1, scale: 1 }}
-                exit={{ opacity: 0, scale: 0.96 }}
-                transition={{ duration: 0.3 }}
-                onClick={() => setLightbox(item)}
-                className="group relative rounded-xl overflow-hidden bg-[#0B0B0B] border border-white/10 cursor-pointer"
-              >
-                <div className="aspect-[4/3] overflow-hidden">
-                  <img
-                    src={item.imageUrl}
-                    alt={item.title}
-                    loading="lazy"
-                    className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-700"
-                  />
+        <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+          {visibleItems.map((item) => (
+            <figure
+              key={item.id}
+              onClick={() => setLightbox(item)}
+              className="group relative rounded-xl overflow-hidden bg-[#0B0B0B] border border-white/10 cursor-pointer"
+            >
+              <div className="aspect-[4/3] overflow-hidden">
+                <img
+                  src={item.imageUrl}
+                  alt={item.title}
+                  loading="lazy"
+                  className="h-full w-full object-cover group-hover:scale-105 transition-transform duration-500"
+                />
+              </div>
+              <div className="absolute top-3 right-3 h-8 w-8 rounded-full bg-[#0B0B0B]/80 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
+                <Expand className="h-4 w-4 text-[#F5F1E9]" />
+              </div>
+              <figcaption className="p-5">
+                <div className="flex items-center justify-between text-[11px] font-mono-tech uppercase tracking-wider text-[#C7A56B]">
+                  <span>{item.category.replace('-', ' ')}</span>
+                  <span>{item.carType}</span>
                 </div>
-                <div className="absolute top-3 right-3 h-8 w-8 rounded-full bg-[#0B0B0B]/70 backdrop-blur-sm flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity">
-                  <Expand className="h-4 w-4 text-[#F5F1E9]" />
-                </div>
-                <figcaption className="p-5">
-                  <div className="flex items-center justify-between text-[11px] font-mono-tech uppercase tracking-wider text-[#C7A56B]">
-                    <span>{item.category.replace('-', ' ')}</span>
-                    <span>{item.carType}</span>
-                  </div>
-                  <h3 className="font-serif-display text-xl font-semibold mt-1.5">
-                    {item.title}
-                  </h3>
-                  <p className="text-xs text-[#858585] mt-1.5">{item.caption}</p>
-                </figcaption>
-              </motion.figure>
-            ))}
-          </AnimatePresence>
-        </motion.div>
+                <h3 className="font-serif-display text-xl font-semibold mt-1.5">
+                  {item.title}
+                </h3>
+                <p className="text-xs text-[#858585] mt-1.5">{item.caption}</p>
+              </figcaption>
+            </figure>
+          ))}
+        </div>
       </div>
 
       {/* Lightbox Modal */}

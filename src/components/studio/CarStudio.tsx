@@ -1,4 +1,4 @@
-import { lazy, Suspense, useEffect, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { ArrowRight, Box, Check, Palette, RotateCcw, Sparkles } from 'lucide-react';
 import {
@@ -417,12 +417,33 @@ export function CarStudio({
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
   const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
   const [webglAvailable, setWebglAvailable] = useState(true);
+  const [studioInView, setStudioInView] = useState(false);
+  const studioRef = useRef<HTMLElement | null>(null);
   const reducedMotion = Boolean(useReducedMotion());
 
   useEffect(() => {
     const supported = isWebGLSupported();
     setWebglAvailable(supported);
     if (!supported) setViewMode('2d');
+  }, []);
+
+  useEffect(() => {
+    const el = studioRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') {
+      setStudioInView(true);
+      return;
+    }
+    const observer = new IntersectionObserver(
+      ([entry]) => {
+        if (entry.isIntersecting) {
+          setStudioInView(true);
+          observer.disconnect();
+        }
+      },
+      { rootMargin: '250px' }
+    );
+    observer.observe(el);
+    return () => observer.disconnect();
   }, []);
 
   const occasionCfg = getOccasionConfig(occasion);
@@ -451,6 +472,7 @@ export function CarStudio({
   return (
     <section
       id="studio"
+      ref={studioRef}
       className="relative bg-[#0B0B0B] py-24 md:py-32 border-t border-white/10"
     >
       <div className="mx-auto max-w-7xl px-6 lg:px-10">
@@ -497,7 +519,7 @@ export function CarStudio({
               </div>
             </div>
 
-            {viewMode === '3d' && webglAvailable ? (
+            {viewMode === '3d' && webglAvailable && studioInView ? (
               <div>
                 <Suspense
                   fallback={

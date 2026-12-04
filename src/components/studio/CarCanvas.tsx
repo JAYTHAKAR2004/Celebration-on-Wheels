@@ -43,7 +43,7 @@ function CameraRig({
   controlsRef: React.RefObject<OrbitControlsImpl | null>;
   reducedMotion: boolean;
 }) {
-  const { camera } = useThree();
+  const { camera, invalidate } = useThree();
   const targetPos = useRef(new THREE.Vector3(...CAMERA_PRESETS[preset].position));
   const targetLook = useRef(new THREE.Vector3(...CAMERA_PRESETS[preset].target));
   const transitioning = useRef(false);
@@ -53,14 +53,16 @@ function CameraRig({
     targetPos.current.set(...cfg.position);
     targetLook.current.set(...cfg.target);
     transitioning.current = true;
+    invalidate();
 
     if (reducedMotion) {
       camera.position.copy(targetPos.current);
       controlsRef.current?.target.copy(targetLook.current);
       controlsRef.current?.update();
       transitioning.current = false;
+      invalidate();
     }
-  }, [preset, camera, controlsRef, reducedMotion]);
+  }, [preset, camera, controlsRef, reducedMotion, invalidate]);
 
   useFrame((_, delta) => {
     if (!transitioning.current || reducedMotion) return;
@@ -70,6 +72,7 @@ function CameraRig({
       controlsRef.current.target.lerp(targetLook.current, alpha);
       controlsRef.current.update();
     }
+    invalidate();
     if (camera.position.distanceTo(targetPos.current) < 0.03) {
       transitioning.current = false;
     }
@@ -87,6 +90,12 @@ function ShowroomScene({
   reducedMotion = false,
 }: CarCanvasProps) {
   const controlsRef = useRef<OrbitControlsImpl | null>(null);
+  const { invalidate } = useThree();
+
+  // Re-render on demand whenever vehicle, paint, occasion, or package changes
+  useEffect(() => {
+    invalidate();
+  }, [carType, carColor.hex, occasion, packageTier, invalidate]);
 
   return (
     <>
@@ -99,8 +108,8 @@ function ShowroomScene({
         position={[5, 8, 5]}
         intensity={1.6}
         castShadow
-        shadow-mapSize-width={1024}
-        shadow-mapSize-height={1024}
+        shadow-mapSize-width={512}
+        shadow-mapSize-height={512}
       />
       <spotLight
         position={[-5, 6, -4]}
@@ -110,8 +119,8 @@ function ShowroomScene({
         penumbra={0.8}
       />
 
-      {/* Procedural Studio Softbox Environment (zero external HDRI network calls) */}
-      <Environment resolution={256}>
+      {/* Procedural Studio Softbox Environment (lightweight 64px cubemap) */}
+      <Environment resolution={64}>
         <group rotation={[-Math.PI / 3, 0, 0]}>
           <Lightformer
             form="rect"
@@ -251,8 +260,9 @@ export function CarCanvas(props: CarCanvasProps & { fallback: ReactNode }) {
       >
         <div className="h-[360px] md:h-[440px] w-full cursor-grab active:cursor-grabbing">
           <Canvas
+            frameloop="demand"
             shadows
-            dpr={[1, 1.5]}
+            dpr={[1, 1.25]}
             gl={{ powerPreference: 'high-performance', antialias: true }}
             camera={{
               position: CAMERA_PRESETS[props.cameraPreset].position,

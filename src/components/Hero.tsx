@@ -18,7 +18,7 @@ export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
         <img
           src="/images/car-black-suv-festive.jpg"
           alt="Decorated black luxury SUV under warm festive lighting"
-          className="h-full w-full object-cover object-center opacity-55 scale-105"
+          className="h-full w-full object-cover object-center opacity-55"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0B] via-[#0B0B0B]/65 to-[#0B0B0B]/50" />
         <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0B] via-[#0B0B0B]/55 to-transparent" />
@@ -30,7 +30,7 @@ export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6 }}
-            className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-[#C7A56B]/35 bg-[#151515]/80 backdrop-blur-sm mb-7"
+            className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-[#C7A56B]/35 bg-[#151515]/90 mb-7"
           >
             <MapPin className="h-3.5 w-3.5 text-[#C7A56B]" />
             <span className="font-mono-tech text-[11px] uppercase tracking-[0.2em] text-[#F5F1E9]">
