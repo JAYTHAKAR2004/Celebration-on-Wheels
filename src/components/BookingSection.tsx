@@ -13,8 +13,10 @@ import {
 } from 'lucide-react';
 import { BRAND } from '../config/brand';
 import {
+  CAR_MODELS,
   OCCASIONS,
   OPTIONAL_EXTRAS,
+  getCarModelInfo,
   getOccasionConfig,
   getPackageConfig,
 } from '../config/pricing';
@@ -258,27 +260,25 @@ export function BookingSection({
 
                 <div>
                   <label className="block font-mono-tech text-xs uppercase tracking-widest text-[#858585] mb-3">
-                    Vehicle Type
+                    Vehicle Model
                   </label>
-                  <div className="grid grid-cols-2 gap-3">
-                    {(['sedan', 'suv'] as CarType[]).map((type) => (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    {CAR_MODELS.map((model) => (
                       <button
-                        key={type}
+                        key={model.id}
                         type="button"
-                        onClick={() => onCarTypeChange(type)}
+                        onClick={() => onCarTypeChange(model.id)}
                         className={`p-4 rounded-lg border text-left transition-all cursor-pointer ${
-                          carType === type
+                          carType === model.id
                             ? 'border-[#C7A56B] bg-[#C7A56B]/10'
                             : 'border-white/10 bg-[#151515] hover:border-white/25'
                         }`}
                       >
                         <div className="font-semibold uppercase text-sm">
-                          {type}
+                          {model.label}
                         </div>
                         <div className="text-xs text-[#858585] mt-1">
-                          {type === 'sedan'
-                            ? 'Compact & Executive Sedans'
-                            : 'SUVs, Crossovers & MPVs'}
+                          {model.category} · {model.examples}
                         </div>
                       </button>
                     ))}
@@ -306,7 +306,7 @@ export function BookingSection({
                     Step 2 — Package & Optional Extras
                   </h3>
                   <p className="text-sm text-[#858585]">
-                    {occasionCfg.label} packages for {carType.toUpperCase()}.
+                    {occasionCfg.label} packages for {getCarModelInfo(carType).label}.
                   </p>
                 </div>
 
@@ -803,7 +803,7 @@ export function BookingSection({
               <div className="flex justify-between">
                 <span className="text-[#858585]">Occasion & Vehicle</span>
                 <span className="font-medium text-[#F5F1E9]">
-                  {occasionCfg.label} ({carType.toUpperCase()})
+                  {occasionCfg.label} ({getCarModelInfo(carType).label})
                 </span>
               </div>
               <div className="flex justify-between">

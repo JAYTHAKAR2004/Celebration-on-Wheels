@@ -1,6 +1,19 @@
 export type OccasionId = 'birthday' | 'anniversary' | 'wedding' | 'new-baby';
 
-export type CarType = 'sedan' | 'suv';
+export type CarType =
+  | 'sedan'
+  | 'suv'
+  | 'tata-tiago'
+  | 'wagonr'
+  | 'suzuki-celerio-gl';
+
+export interface CarModelInfo {
+  id: CarType;
+  label: string;
+  category: string;
+  examples: string;
+  targetLength: number;
+}
 
 export type PackageTier = 'tier1' | 'tier2' | 'tier3';
 

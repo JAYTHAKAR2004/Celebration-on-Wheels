@@ -1,6 +1,7 @@
 import { BRAND } from '../config/brand';
 import {
   OPTIONAL_EXTRAS,
+  getCarModelInfo,
   getOccasionConfig,
   getPackageConfig,
 } from '../config/pricing';
@@ -128,7 +129,7 @@ export function buildWhatsAppBookingMessage(params: {
     `*Celebration & Vehicle*`,
     `• Occasion: ${occasion.label}`,
     `• Package: ${pkg.name}`,
-    `• Vehicle Type: ${params.carType === 'suv' ? 'SUV' : 'Sedan'}`,
+    `• Vehicle Type: ${getCarModelInfo(params.carType).label}`,
     `• Studio Paint Preview: ${params.carColorName}`,
     `• Extras: ${extrasNames.length > 0 ? extrasNames.join(', ') : 'None'}`,
     params.customer.bannerText.trim()

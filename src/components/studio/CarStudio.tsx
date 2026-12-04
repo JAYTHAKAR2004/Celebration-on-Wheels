@@ -1,7 +1,14 @@
 import { lazy, Suspense, useEffect, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
 import { ArrowRight, Box, Check, Palette, RotateCcw, Sparkles } from 'lucide-react';
-import { CAR_COLORS, OCCASIONS, getOccasionConfig, getPackageConfig } from '../../config/pricing';
+import {
+  CAR_COLORS,
+  CAR_MODELS,
+  OCCASIONS,
+  getCarModelInfo,
+  getOccasionConfig,
+  getPackageConfig,
+} from '../../config/pricing';
 import { formatINR } from '../../lib/pricing';
 import type {
   CameraPreset,
@@ -420,6 +427,7 @@ export function CarStudio({
 
   const occasionCfg = getOccasionConfig(occasion);
   const packageCfg = getPackageConfig(occasion, packageTier);
+  const carInfo = getCarModelInfo(carType);
   const price = packageCfg.prices[carType];
 
   const fallback2D = (
@@ -470,8 +478,7 @@ export function CarStudio({
               <div className="flex items-center gap-2.5">
                 <span className="h-2 w-2 rounded-full bg-[#C7A56B]" />
                 <span className="font-mono-tech text-xs uppercase tracking-widest text-[#F5F1E9]">
-                  {carType === 'suv' ? 'Flagship SUV' : 'Executive Sedan'} ·{' '}
-                  {carColor.name}
+                  {carInfo.category} ({carInfo.label}) · {carColor.name}
                 </span>
               </div>
               <div className="flex items-center gap-2">
@@ -552,7 +559,7 @@ export function CarStudio({
                   Live Configuration
                 </p>
                 <p className="text-sm font-medium text-[#F5F1E9] mt-0.5">
-                  {occasionCfg.label} · {packageCfg.name} ({carType.toUpperCase()})
+                  {occasionCfg.label} · {packageCfg.name} ({carInfo.label})
                 </p>
               </div>
               <div className="text-right">
@@ -571,27 +578,31 @@ export function CarStudio({
             {/* 1. Vehicle Type */}
             <div>
               <label className="block font-mono-tech text-xs uppercase tracking-[0.2em] text-[#858585] mb-3">
-                01 / Vehicle Silhouette
+                01 / Vehicle Model
               </label>
-              <div className="grid grid-cols-2 gap-3">
-                {(['sedan', 'suv'] as CarType[]).map((type) => {
-                  const active = carType === type;
+              <div className="grid grid-cols-2 gap-2.5">
+                {CAR_MODELS.map((model, idx) => {
+                  const active = carType === model.id;
+                  const isLastOdd =
+                    CAR_MODELS.length % 2 === 1 && idx === CAR_MODELS.length - 1;
                   return (
                     <button
-                      key={type}
+                      key={model.id}
                       type="button"
-                      onClick={() => onCarTypeChange(type)}
-                      className={`px-4 py-3 rounded-lg border text-left transition-all cursor-pointer ${
+                      onClick={() => onCarTypeChange(model.id)}
+                      className={`px-3.5 py-2.5 rounded-lg border text-left transition-all cursor-pointer ${
+                        isLastOdd ? 'col-span-2' : ''
+                      } ${
                         active
                           ? 'border-[#C7A56B] bg-[#C7A56B]/10 text-[#F5F1E9]'
                           : 'border-white/10 bg-[#0B0B0B] text-[#858585] hover:border-white/25 hover:text-[#F5F1E9]'
                       }`}
                     >
-                      <div className="text-sm font-semibold uppercase tracking-wider">
-                        {type}
+                      <div className="text-xs font-semibold uppercase tracking-wider">
+                        {model.label}
                       </div>
-                      <div className="text-xs opacity-75 mt-0.5">
-                        {type === 'sedan' ? 'City, Virtus, C-Class' : 'Creta, Fortuner, X5'}
+                      <div className="text-[11px] opacity-75 mt-0.5 truncate">
+                        {model.examples}
                       </div>
                     </button>
                   );

@@ -4,6 +4,7 @@ import { ContactShadows, Environment, Lightformer, OrbitControls } from '@react-
 import * as THREE from 'three';
 import type { OrbitControls as OrbitControlsImpl } from 'three-stdlib';
 import type { CameraPreset, CarColorOption, CarType, OccasionId, PackageTier } from '../../types/booking';
+import { getCarModelInfo } from '../../config/pricing';
 import { CarDecorations } from './decorations/CarDecorations';
 import { GlbVehicleModel } from './models/GlbVehicleModel';
 import { CAMERA_PRESETS, EXTERNAL_GLB_MODELS } from './models/modelConfig';
@@ -163,6 +164,7 @@ function ShowroomScene({
             <Suspense fallback={null}>
               <GlbVehicleModel
                 url={EXTERNAL_GLB_MODELS[carType].url}
+                targetLength={getCarModelInfo(carType).targetLength}
                 colorHex={carColor.hex}
                 metalness={carColor.metalness}
                 roughness={carColor.roughness}

@@ -1,5 +1,11 @@
 import { Check, Plus } from 'lucide-react';
-import { OCCASIONS, OPTIONAL_EXTRAS, getOccasionConfig } from '../config/pricing';
+import {
+  CAR_MODELS,
+  OCCASIONS,
+  OPTIONAL_EXTRAS,
+  getCarModelInfo,
+  getOccasionConfig,
+} from '../config/pricing';
 import { formatINR } from '../lib/pricing';
 import type { CarType, OccasionId, PackageTier } from '../types/booking';
 
@@ -53,20 +59,20 @@ export function PackagesSection({
               ))}
             </div>
 
-            {/* Sedan / SUV Toggle */}
-            <div className="inline-flex rounded-lg bg-[#0B0B0B] p-1 border border-white/10">
-              {(['sedan', 'suv'] as CarType[]).map((type) => (
+            {/* Vehicle Model Toggle */}
+            <div className="inline-flex flex-wrap rounded-lg bg-[#0B0B0B] p-1 border border-white/10">
+              {CAR_MODELS.map((model) => (
                 <button
-                  key={type}
+                  key={model.id}
                   type="button"
-                  onClick={() => onCarTypeChange(type)}
-                  className={`px-3.5 py-2 rounded-md text-xs font-mono-tech uppercase transition-colors cursor-pointer ${
-                    carType === type
+                  onClick={() => onCarTypeChange(model.id)}
+                  className={`px-3 py-2 rounded-md text-xs font-mono-tech uppercase transition-colors cursor-pointer ${
+                    carType === model.id
                       ? 'bg-[#F5F1E9] text-[#0B0B0B]'
                       : 'text-[#858585] hover:text-[#F5F1E9]'
                   }`}
                 >
-                  {type}
+                  {model.label}
                 </button>
               ))}
             </div>
@@ -103,7 +109,7 @@ export function PackagesSection({
                       {formatINR(pkg.prices[carType])}
                     </span>
                     <span className="text-xs text-[#858585] ml-2 uppercase">
-                      / {carType}
+                      / {getCarModelInfo(carType).label}
                     </span>
                   </div>
                   <span className="font-mono-tech text-xs text-[#858585]">

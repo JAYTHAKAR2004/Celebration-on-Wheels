@@ -124,6 +124,43 @@ describe('Pricing Engine', () => {
       'urgent',
     ]);
   });
+
+  it('calculates hatchback pricing for Tata Tiago, WagonR, and Suzuki Celerio GL', () => {
+    const tiago = calculatePricing({
+      occasion: 'birthday',
+      carType: 'tata-tiago',
+      packageTier: 'tier1',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-12-02',
+      preferredTime: '14:00',
+      now: new Date(2026, 11, 2, 9, 0),
+    });
+    const wagonr = calculatePricing({
+      occasion: 'wedding',
+      carType: 'wagonr',
+      packageTier: 'tier2',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-12-02',
+      preferredTime: '14:00',
+      now: new Date(2026, 11, 2, 9, 0),
+    });
+    const celerio = calculatePricing({
+      occasion: 'new-baby',
+      carType: 'suzuki-celerio-gl',
+      packageTier: 'tier3',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-12-02',
+      preferredTime: '14:00',
+      now: new Date(2026, 11, 2, 9, 0),
+    });
+
+    expect(tiago.packagePrice).toBe(1299);
+    expect(wagonr.packagePrice).toBe(5999);
+    expect(celerio.packagePrice).toBe(4299);
+  });
 });
 
 describe('Customer Details Validation', () => {
