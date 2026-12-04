@@ -126,7 +126,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Sculpted balloon clusters, satin bonnet ribbons, custom birthday banners and warm ambient lighting tailored for midnight or daytime surprises.',
     accentHex: '#C7A56B',
-    imageUrl: '/images/car-red-ribbon.jpg',
+    imageUrl: '/images/occasion-birthday.jpg',
     packages: [
       {
         tier: 'tier1',
@@ -193,7 +193,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Velvet rose arrangements, heart-shaped balloons, champagne satin ribbons and soft romantic illumination for timeless evening drives.',
     accentHex: '#B84A52',
-    imageUrl: '/images/car-silver-tulle.jpg',
+    imageUrl: '/images/occasion-anniversary.jpg',
     packages: [
       {
         tier: 'tier1',
@@ -327,7 +327,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Soft pastel balloons, plush teddy bear accents, Welcome Baby banners and delicate ribbons designed for a joyful hospital-to-home arrival.',
     accentHex: '#8FB8C9',
-    imageUrl: '/images/car-white-suv-pastel.jpg',
+    imageUrl: '/images/occasion-new-baby.jpg',
     packages: [
       {
         tier: 'tier1',
