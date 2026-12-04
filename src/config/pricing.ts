@@ -82,8 +82,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Sculpted balloon clusters, satin bonnet ribbons, custom birthday banners and warm ambient lighting tailored for midnight or daytime surprises.',
     accentHex: '#C7A56B',
-    imageUrl:
-      'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1400&q=80',
+    imageUrl: '/images/car-red-ribbon.jpg',
     packages: [
       {
         tier: 'tier1',
@@ -132,8 +131,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Velvet rose arrangements, heart-shaped balloons, champagne satin ribbons and soft romantic illumination for timeless evening drives.',
     accentHex: '#B84A52',
-    imageUrl:
-      'https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=1400&q=80',
+    imageUrl: '/images/car-silver-tulle.jpg',
     packages: [
       {
         tier: 'tier1',
@@ -182,8 +180,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Architectural floral bonnet garlands, fresh & silk botanicals, flowing organza ribbons and a bespoke Just Married board.',
     accentHex: '#D8B982',
-    imageUrl:
-      'https://images.unsplash.com/photo-1511919884226-fd3cad34687c?auto=format&fit=crop&w=1400&q=80',
+    imageUrl: '/images/car-white-bmw-wedding.jpg',
     packages: [
       {
         tier: 'tier1',
@@ -232,8 +229,7 @@ export const OCCASIONS: OccasionConfig[] = [
     description:
       'Soft pastel balloons, plush teddy bear accents, Welcome Baby banners and delicate ribbons designed for a joyful hospital-to-home arrival.',
     accentHex: '#8FB8C9',
-    imageUrl:
-      'https://images.unsplash.com/photo-1552519507-da3b142c6e3d?auto=format&fit=crop&w=1400&q=80',
+    imageUrl: '/images/car-white-suv-pastel.jpg',
     packages: [
       {
         tier: 'tier1',

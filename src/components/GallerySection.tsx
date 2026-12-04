@@ -16,57 +16,43 @@ interface GalleryItem {
 const GALLERY_ITEMS: GalleryItem[] = [
   {
     id: 'g1',
-    title: 'Midnight Pearl Sedan — Birthday Styling',
+    title: 'Crimson Sedan — Ribbon & Floral Rear',
     category: 'birthday',
     carType: 'sedan',
-    caption: 'Editorial concept: Champagne & chrome balloon cluster with warm fairy lights.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Peach and ivory rose bouquet with sheer tulle draping and door-handle florals.',
+    imageUrl: '/images/car-red-ribbon.jpg',
   },
   {
     id: 'g2',
-    title: 'Grand SUV — Wedding Procession',
+    title: 'Midnight SUV — Festive Floral Garland',
     category: 'wedding',
     carType: 'suv',
-    caption: 'Editorial concept: Architectural floral bonnet garland & satin organza ribbons.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1511919884226-fd3cad34687c?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Vibrant bonnet floral garland with roof crown arrangement under warm evening lights.',
+    imageUrl: '/images/car-black-suv-festive.jpg',
   },
   {
     id: 'g3',
-    title: 'Crimson Evening — Anniversary Drive',
+    title: 'Silver Executive Sedan — Tulle & Ivory',
     category: 'anniversary',
     carType: 'sedan',
-    caption: 'Editorial concept: Deep rose accents, heart balloons & soft amber glow.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1549399542-7e3f8b79c341?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Ivory floral bonnet centerpiece with sheer white tulle ribbons and grille bows.',
+    imageUrl: '/images/car-silver-tulle.jpg',
   },
   {
     id: 'g4',
-    title: 'Pastel Welcome — New Baby SUV',
+    title: 'Pearl White SUV — Pastel Floral',
     category: 'new-baby',
     carType: 'suv',
-    caption: 'Editorial concept: Soft pastel balloon arch & plush teddy bonnet centerpiece.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1552519507-da3b142c6e3d?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Soft blush and cream floral bonnet styling with matching mirror accents.',
+    imageUrl: '/images/car-white-suv-pastel.jpg',
   },
   {
     id: 'g5',
-    title: 'Executive Sedan — Royal Floral',
+    title: 'White Executive Sedan — Classic Rose',
     category: 'wedding',
     carType: 'sedan',
-    caption: 'Editorial concept: Fresh rose & gypsophila V-garland with Just Married plaque.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1492144534655-ae79c964c9d7?auto=format&fit=crop&w=1200&q=80',
-  },
-  {
-    id: 'g6',
-    title: 'Flagship SUV — Milestone Birthday',
-    category: 'birthday',
-    carType: 'suv',
-    caption: 'Editorial concept: Roofline balloon bouquet & personalized name banner.',
-    imageUrl:
-      'https://images.unsplash.com/photo-1519641471654-76ce0107ad1b?auto=format&fit=crop&w=1200&q=80',
+    caption: 'Red and white rose bonnet runner with roof floral crown and door-handle bouquets.',
+    imageUrl: '/images/car-white-bmw-wedding.jpg',
   },
 ];
 
@@ -105,7 +91,7 @@ export function GallerySection() {
               Styled for every silhouette.
             </h2>
             <p className="text-xs text-[#858585] mt-2">
-              Curated automotive lookbook concepts (representative styling inspiration).
+              Real decorated car showcase across Sedans and SUVs.
             </p>
           </div>
 

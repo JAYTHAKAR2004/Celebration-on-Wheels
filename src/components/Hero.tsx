@@ -13,11 +13,11 @@ export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
       id="home"
       className="relative min-h-screen flex items-end pb-16 pt-32 md:pb-24 overflow-hidden bg-[#0B0B0B]"
     >
-      {/* Background Cinematic Automotive Photography */}
+      {/* Background Cinematic Decorated Car Photography */}
       <div className="absolute inset-0">
         <img
-          src="https://images.unsplash.com/photo-1503376780353-7e6692767b70?auto=format&fit=crop&w=2000&q=85"
-          alt="Luxury dark sports sedan in dramatic studio lighting"
+          src="/images/car-black-suv-festive.jpg"
+          alt="Decorated black luxury SUV under warm festive lighting"
           className="h-full w-full object-cover object-center opacity-55 scale-105"
         />
         <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0B] via-[#0B0B0B]/65 to-[#0B0B0B]/50" />
