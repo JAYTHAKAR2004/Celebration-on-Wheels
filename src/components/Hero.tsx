@@ -12,6 +12,7 @@ const LazyHeroBlueprintCanvas = lazy(() =>
 interface HeroProps {
   onCreateCelebration: () => void;
   onExploreServices: () => void;
+  onActivatePortal: () => void;
 }
 
 const HERO_IMAGE = '/images/car-black-suv-festive.jpg';
@@ -38,7 +39,11 @@ function shouldEnableBlueprint(): boolean {
   }
 }
 
-export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
+export function Hero({
+  onCreateCelebration,
+  onExploreServices,
+  onActivatePortal,
+}: HeroProps) {
   const sectionRef = useRef<HTMLElement | null>(null);
   const reducedMotion = Boolean(useReducedMotion());
   const [enableBlueprint, setEnableBlueprint] = useState(false);
@@ -104,13 +109,39 @@ export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
             initial={{ opacity: 0, y: 16 }}
             animate={{ opacity: 1, y: 0 }}
             transition={{ duration: 0.6 }}
-            className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-[#C7A56B]/35 bg-[#151515]/90 mb-7"
+            className="inline-flex items-center gap-2.5 px-3.5 py-1.5 rounded-full border border-[#C7A56B]/35 bg-[#151515]/90 mb-5"
           >
             <MapPin className="h-3.5 w-3.5 text-[#C7A56B]" />
             <span className="font-mono-tech text-[11px] uppercase tracking-[0.2em] text-[#F5F1E9]">
               Doorstep Service · {BRAND.city}
             </span>
           </motion.div>
+
+          {/* Selectable પ્રસંગ Headline with Accessible Letter Portal Trigger on 'સં' */}
+          <div className="mb-3 flex flex-wrap items-baseline gap-4 select-text">
+            <div className="font-serif-display text-4xl sm:text-5xl font-semibold tracking-wide text-[#F5F1E9] select-text">
+              <span>પ્ર</span>
+              <span
+                role="button"
+                tabIndex={0}
+                onClick={onActivatePortal}
+                onKeyDown={(e) => {
+                  if (e.key === 'Enter' || e.key === ' ') {
+                    e.preventDefault();
+                    onActivatePortal();
+                  }
+                }}
+                aria-label="Activate પ્રસંગ letter portal to enter 3D Car Studio"
+                className="inline-block text-[#C7A56B] border-b-2 border-[#C7A56B]/60 hover:border-[#C7A56B] hover:scale-110 focus:outline-none focus-visible:ring-2 focus-visible:ring-[#C7A56B] rounded-sm px-0.5 transition-transform cursor-pointer"
+              >
+                સં
+              </span>
+              <span>ગ</span>
+            </div>
+            <span className="font-mono-tech text-[11px] uppercase tracking-[0.18em] text-[#858585]">
+              Select &ldquo;સં&rdquo; to enter studio
+            </span>
+          </div>
 
           <motion.h1
             initial={{ opacity: 0, y: 22 }}

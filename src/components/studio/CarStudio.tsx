@@ -1,6 +1,6 @@
 import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { motion, useReducedMotion } from 'framer-motion';
-import { ArrowRight, Box, Check, Palette, RotateCcw, Sparkles } from 'lucide-react';
+import { ArrowLeft, ArrowRight, Box, Check, Palette, RotateCcw, Sparkles } from 'lucide-react';
 import {
   CAR_COLORS,
   CAR_MODELS,
@@ -46,6 +46,8 @@ interface CarStudioProps {
   packageTier: PackageTier;
   onPackageTierChange: (tier: PackageTier) => void;
   onProceedToBook: () => void;
+  enteredViaPortal?: boolean;
+  onBackToHome?: () => void;
 }
 
 function StudioVehicleIllustration({
@@ -413,6 +415,8 @@ export function CarStudio({
   packageTier,
   onPackageTierChange,
   onProceedToBook,
+  enteredViaPortal = false,
+  onBackToHome,
 }: CarStudioProps) {
   const [cameraPreset, setCameraPreset] = useState<CameraPreset>('hero');
   const [viewMode, setViewMode] = useState<'3d' | '2d'>('3d');
@@ -479,6 +483,16 @@ export function CarStudio({
         {/* Header */}
         <div className="flex flex-col md:flex-row md:items-end justify-between gap-6 mb-12">
           <div>
+            {enteredViaPortal && onBackToHome && (
+              <button
+                type="button"
+                onClick={onBackToHome}
+                className="mb-4 px-3.5 py-1.5 rounded-full border border-[#C7A56B]/40 text-xs text-[#C7A56B] hover:bg-[#C7A56B]/10 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <ArrowLeft className="h-3.5 w-3.5" />
+                <span>Back to પ્રસંગ</span>
+              </button>
+            )}
             <p className="font-mono-tech text-xs uppercase tracking-[0.25em] text-[#C7A56B] mb-3">
               Interactive Celebration Studio
             </p>

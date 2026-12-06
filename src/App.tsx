@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { lazy, Suspense, useState } from 'react';
 import { MotionConfig } from 'framer-motion';
 import { AdminAndFeedbackModal } from './components/AdminAndFeedbackModal';
 import { BookingSection } from './components/BookingSection';
@@ -34,6 +34,39 @@ import type {
 } from './types/booking';
 import type { AppNotification, LocalBookingRecord } from './types/notification';
 
+const LazyLetterPortalOverlay = lazy(() =>
+  import('./components/LetterPortalOverlay').then((m) => ({
+    default: m.LetterPortalOverlay,
+  }))
+);
+
+function prefersReducedMotion(): boolean {
+  if (typeof window === 'undefined') return false;
+  return Boolean(window.matchMedia?.('(prefers-reduced-motion: reduce)').matches);
+}
+
+function canUse3DPortal(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.innerWidth < 768) return false;
+  if (prefersReducedMotion()) return false;
+  if (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.hardwareConcurrency === 'number' &&
+    navigator.hardwareConcurrency <= 2
+  ) {
+    return false;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    return Boolean(
+      window.WebGLRenderingContext &&
+        (canvas.getContext('webgl2') || canvas.getContext('webgl'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function App() {
   const [occasion, setOccasion] = useState<OccasionId>('birthday');
   const [carType, setCarType] = useState<CarType>('sedan');
@@ -41,6 +74,10 @@ export function App() {
   const [packageTier, setPackageTier] = useState<PackageTier>('tier2');
   const [extras, setExtras] = useState<ExtraId[]>([]);
   const [modalMode, setModalMode] = useState<'admin' | 'feedback' | null>(null);
+  const [portalMode, setPortalMode] = useState<'intro' | 'studio' | null>(() =>
+    prefersReducedMotion() ? null : 'intro'
+  );
+  const [enteredViaPortal, setEnteredViaPortal] = useState(false);
 
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
     loadNotifications()
@@ -62,6 +99,24 @@ export function App() {
   const scrollTo = (id: string) => {
     const el = document.getElementById(id);
     el?.scrollIntoView({ behavior: 'smooth' });
+  };
+
+  const handleActivatePortal = () => {
+    setEnteredViaPortal(true);
+    if (canUse3DPortal()) {
+      setPortalMode('studio');
+    } else {
+      scrollTo('studio');
+    }
+  };
+
+  const handlePortalComplete = () => {
+    const completedMode = portalMode;
+    setPortalMode(null);
+    if (completedMode === 'studio') {
+      const el = document.getElementById('studio');
+      el?.scrollIntoView({ behavior: 'auto' });
+    }
   };
 
   const handleToggleExtra = (id: ExtraId) => {
@@ -258,6 +313,7 @@ export function App() {
           <Hero
             onCreateCelebration={() => scrollTo('studio')}
             onExploreServices={() => scrollTo('services')}
+            onActivatePortal={handleActivatePortal}
           />
 
           <OccasionsSection onSelectOccasion={handleSelectOccasionFromGrid} />
@@ -272,6 +328,8 @@ export function App() {
             packageTier={packageTier}
             onPackageTierChange={setPackageTier}
             onProceedToBook={() => scrollTo('booking')}
+            enteredViaPortal={enteredViaPortal}
+            onBackToHome={() => scrollTo('home')}
           />
 
           <PackagesSection
@@ -328,6 +386,33 @@ export function App() {
           onStaffAction={handleStaffAction}
           onFeedbackSubmitted={handleFeedbackSubmitted}
         />
+
+        {portalMode && (
+          <Suspense
+            fallback={
+              portalMode === 'intro' ? (
+                <div className="fixed inset-0 z-[60] bg-[#0B0B0B] flex flex-col items-center justify-center gap-3">
+                  <div className="font-serif-display text-6xl text-[#F5F1E9] tracking-wide">
+                    <span>પ્ર</span>
+                    <span className="text-[#C7A56B]">સં</span>
+                    <span>ગ</span>
+                  </div>
+                  <p className="font-mono-tech text-[11px] uppercase tracking-[0.28em] text-[#858585]">
+                    Doorstep Car Decoration · Ahmedabad
+                  </p>
+                </div>
+              ) : null
+            }
+          >
+            <LazyLetterPortalOverlay
+              active={Boolean(portalMode)}
+              mode={portalMode}
+              use3D={canUse3DPortal()}
+              onComplete={handlePortalComplete}
+              onCancel={() => setPortalMode(null)}
+            />
+          </Suspense>
+        )}
       </div>
     </MotionConfig>
   );
