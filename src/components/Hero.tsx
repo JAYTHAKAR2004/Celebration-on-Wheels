@@ -1,26 +1,100 @@
-import { motion } from 'framer-motion';
-import { ArrowRight, MapPin, ShieldCheck } from 'lucide-react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
+import { motion, useReducedMotion } from 'framer-motion';
+import { ArrowRight, MapPin, ShieldCheck, Sparkles } from 'lucide-react';
 import { BRAND } from '../config/brand';
+
+const LazyHeroBlueprintCanvas = lazy(() =>
+  import('./HeroBlueprintCanvas').then((m) => ({
+    default: m.HeroBlueprintCanvas,
+  }))
+);
 
 interface HeroProps {
   onCreateCelebration: () => void;
   onExploreServices: () => void;
 }
 
+const HERO_IMAGE = '/images/car-black-suv-festive.jpg';
+
+function shouldEnableBlueprint(): boolean {
+  if (typeof window === 'undefined') return false;
+  if (window.innerWidth < 768) return false;
+  if (window.matchMedia?.('(pointer: coarse)').matches) return false;
+  if (
+    typeof navigator !== 'undefined' &&
+    typeof navigator.hardwareConcurrency === 'number' &&
+    navigator.hardwareConcurrency <= 2
+  ) {
+    return false;
+  }
+  try {
+    const canvas = document.createElement('canvas');
+    return Boolean(
+      window.WebGLRenderingContext &&
+        (canvas.getContext('webgl2') || canvas.getContext('webgl'))
+    );
+  } catch {
+    return false;
+  }
+}
+
 export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
+  const sectionRef = useRef<HTMLElement | null>(null);
+  const reducedMotion = Boolean(useReducedMotion());
+  const [enableBlueprint, setEnableBlueprint] = useState(false);
+  const [pointerPos, setPointerPos] = useState({ x: 0.5, y: 0.5, active: false });
+
+  useEffect(() => {
+    if (reducedMotion) {
+      setEnableBlueprint(false);
+      return;
+    }
+    setEnableBlueprint(shouldEnableBlueprint());
+  }, [reducedMotion]);
+
+  const handlePointerMove = (e: React.PointerEvent<HTMLElement>) => {
+    if (!enableBlueprint || !sectionRef.current) return;
+    const rect = sectionRef.current.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+    const x = Math.max(0, Math.min(1, (e.clientX - rect.left) / rect.width));
+    const y = Math.max(0, Math.min(1, (e.clientY - rect.top) / rect.height));
+    setPointerPos({ x, y, active: true });
+  };
+
+  const handlePointerLeave = () => {
+    setPointerPos((prev) => ({ ...prev, active: false }));
+  };
+
+  const staticHeroImage = (
+    <img
+      src={HERO_IMAGE}
+      alt="Decorated black luxury SUV under warm festive lighting"
+      className="h-full w-full object-cover object-center opacity-55"
+    />
+  );
+
   return (
     <section
       id="home"
+      ref={sectionRef}
+      onPointerMove={handlePointerMove}
+      onPointerLeave={handlePointerLeave}
       className="relative min-h-screen flex items-end pb-16 pt-32 md:pb-24 overflow-hidden bg-[#0B0B0B]"
     >
-      {/* Background Cinematic Decorated Car Photography */}
-      <div className="absolute inset-0">
-        <img
-          src="/images/car-black-suv-festive.jpg"
-          alt="Decorated black luxury SUV under warm festive lighting"
-          className="h-full w-full object-cover object-center opacity-55"
-        />
-        <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0B] via-[#0B0B0B]/65 to-[#0B0B0B]/50" />
+      {/* Background: Three.js Blueprint Reveal on Desktop, Static Image Fallback on Mobile / Reduced Motion */}
+      <div className="absolute inset-0 pointer-events-none">
+        {enableBlueprint ? (
+          <Suspense fallback={staticHeroImage}>
+            <LazyHeroBlueprintCanvas
+              imageUrl={HERO_IMAGE}
+              pointerPos={pointerPos}
+              fallback={staticHeroImage}
+            />
+          </Suspense>
+        ) : (
+          staticHeroImage
+        )}
+        <div className="absolute inset-0 bg-gradient-to-t from-[#0B0B0B] via-[#0B0B0B]/60 to-[#0B0B0B]/45" />
         <div className="absolute inset-0 bg-gradient-to-r from-[#0B0B0B] via-[#0B0B0B]/55 to-transparent" />
       </div>
 
@@ -94,11 +168,17 @@ export function Hero({ onCreateCelebration, onExploreServices }: HeroProps) {
               <span className="text-[#F5F1E9] font-medium">30% Advance</span> ·
               Transparent Pricing
             </div>
-            <div>{BRAND.tagline}</div>
+            {enableBlueprint ? (
+              <div className="inline-flex items-center gap-1.5 text-[#C7A56B]">
+                <Sparkles className="h-3.5 w-3.5" />
+                <span>Move cursor to reveal full colour</span>
+              </div>
+            ) : (
+              <div>{BRAND.tagline}</div>
+            )}
           </motion.div>
         </div>
       </div>
     </section>
   );
 }
-
