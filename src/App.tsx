@@ -74,10 +74,7 @@ export function App() {
   const [packageTier, setPackageTier] = useState<PackageTier>('tier2');
   const [extras, setExtras] = useState<ExtraId[]>([]);
   const [modalMode, setModalMode] = useState<'admin' | 'feedback' | null>(null);
-  const [portalMode, setPortalMode] = useState<'intro' | 'studio' | null>(() =>
-    prefersReducedMotion() ? null : 'intro'
-  );
-  const [enteredViaPortal, setEnteredViaPortal] = useState(false);
+  const [showIntro, setShowIntro] = useState<boolean>(() => !prefersReducedMotion());
 
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
     loadNotifications()
@@ -99,24 +96,6 @@ export function App() {
   const scrollTo = (id: string) => {
     const el = document.getElementById(id);
     el?.scrollIntoView({ behavior: 'smooth' });
-  };
-
-  const handleActivatePortal = () => {
-    setEnteredViaPortal(true);
-    if (canUse3DPortal()) {
-      setPortalMode('studio');
-    } else {
-      scrollTo('studio');
-    }
-  };
-
-  const handlePortalComplete = () => {
-    const completedMode = portalMode;
-    setPortalMode(null);
-    if (completedMode === 'studio') {
-      const el = document.getElementById('studio');
-      el?.scrollIntoView({ behavior: 'auto' });
-    }
   };
 
   const handleToggleExtra = (id: ExtraId) => {
@@ -313,7 +292,6 @@ export function App() {
           <Hero
             onCreateCelebration={() => scrollTo('studio')}
             onExploreServices={() => scrollTo('services')}
-            onActivatePortal={handleActivatePortal}
           />
 
           <OccasionsSection onSelectOccasion={handleSelectOccasionFromGrid} />
@@ -328,8 +306,6 @@ export function App() {
             packageTier={packageTier}
             onPackageTierChange={setPackageTier}
             onProceedToBook={() => scrollTo('booking')}
-            enteredViaPortal={enteredViaPortal}
-            onBackToHome={() => scrollTo('home')}
           />
 
           <PackagesSection
@@ -387,29 +363,27 @@ export function App() {
           onFeedbackSubmitted={handleFeedbackSubmitted}
         />
 
-        {portalMode && (
+        {showIntro && (
           <Suspense
             fallback={
-              portalMode === 'intro' ? (
-                <div className="fixed inset-0 z-[60] bg-[#0B0B0B] flex flex-col items-center justify-center gap-3">
-                  <div className="font-serif-display text-6xl text-[#F5F1E9] tracking-wide">
-                    <span>પ્ર</span>
-                    <span className="text-[#C7A56B]">સં</span>
-                    <span>ગ</span>
-                  </div>
-                  <p className="font-mono-tech text-[11px] uppercase tracking-[0.28em] text-[#858585]">
-                    Doorstep Car Decoration · Ahmedabad
-                  </p>
+              <div className="fixed inset-0 z-[60] bg-[#0B0B0B] flex flex-col items-center justify-center gap-3">
+                <div className="font-serif-display text-6xl text-[#F5F1E9] tracking-wide">
+                  <span>પ્ર</span>
+                  <span className="text-[#C7A56B]">સં</span>
+                  <span>ગ</span>
                 </div>
-              ) : null
+                <p className="font-mono-tech text-[11px] uppercase tracking-[0.28em] text-[#858585]">
+                  Doorstep Car Decoration · Ahmedabad
+                </p>
+              </div>
             }
           >
             <LazyLetterPortalOverlay
-              active={Boolean(portalMode)}
-              mode={portalMode}
+              active={showIntro}
+              mode="intro"
               use3D={canUse3DPortal()}
-              onComplete={handlePortalComplete}
-              onCancel={() => setPortalMode(null)}
+              onComplete={() => setShowIntro(false)}
+              onCancel={() => setShowIntro(false)}
             />
           </Suspense>
         )}
