@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   Bell,
   BellRing,
@@ -12,6 +12,7 @@ import {
   X,
 } from 'lucide-react';
 import { BRAND } from '../config/brand';
+import { adminApi, type ApiBooking, type ApiUser } from '../lib/api';
 import {
   buildWhatsAppUrl,
   parseBookingMessage,
@@ -31,6 +32,7 @@ import type {
 interface AdminAndFeedbackModalProps {
   mode: 'admin' | 'feedback' | null;
   onClose: () => void;
+  authUser?: ApiUser | null;
   notifications: AppNotification[];
   localBookings: LocalBookingRecord[];
   onMarkRead: (id: string) => void;
@@ -62,6 +64,7 @@ const ADMIN_CATEGORIES: { id: 'all' | AdminNotificationType; label: string }[] =
 export function AdminAndFeedbackModal({
   mode,
   onClose,
+  authUser = null,
   notifications,
   localBookings,
   onMarkRead,
@@ -78,6 +81,28 @@ export function AdminAndFeedbackModal({
   const [categoryFilter, setCategoryFilter] = useState<'all' | AdminNotificationType>('all');
   const [selectedBookingId, setSelectedBookingId] = useState<string | null>(null);
   const [pushPerm, setPushPerm] = useState(getBrowserNotificationPermission);
+  const [serverBookings, setServerBookings] = useState<ApiBooking[] | null>(null);
+  const [serverSummary, setServerSummary] = useState<{
+    totalBookings: number;
+    pendingBookings: number;
+    confirmedBookings: number;
+    verifiedRevenueInr: number;
+  } | null>(null);
+
+  const isAdminAuthenticated = authUser?.role === 'ADMIN';
+  const effectiveUnlocked = unlocked || isAdminAuthenticated;
+
+  useEffect(() => {
+    if (mode !== 'admin' || !isAdminAuthenticated) return;
+    adminApi
+      .dashboard()
+      .then((res) => setServerSummary(res.summary))
+      .catch(() => {});
+    adminApi
+      .listBookings()
+      .then((items) => setServerBookings(items))
+      .catch(() => {});
+  }, [mode, isAdminAuthenticated]);
 
   // WhatsApp Parser state
   const [rawMessage, setRawMessage] = useState('');
@@ -179,7 +204,7 @@ export function AdminAndFeedbackModal({
 
           <div className="flex items-center gap-2.5">
             {/* Admin Notification Bell + Dropdown */}
-            {mode === 'admin' && unlocked && (
+            {mode === 'admin' && effectiveUnlocked && (
               <div className="relative">
                 <button
                   type="button"
@@ -272,7 +297,7 @@ export function AdminAndFeedbackModal({
         </div>
 
         {mode === 'admin' ? (
-          !unlocked ? (
+          !effectiveUnlocked ? (
             <form onSubmit={handleUnlock} className="space-y-4">
               <div className="p-4 rounded-lg bg-[#0B0B0B] border border-white/10 text-xs text-[#858585] flex items-start gap-3">
                 <Lock className="h-4 w-4 text-[#C7A56B] shrink-0 mt-0.5" />
@@ -455,6 +480,103 @@ export function AdminAndFeedbackModal({
                 </div>
               ) : (
                 <div className="space-y-6">
+                  {/* Live Database Bookings & KPIs (when signed in as ADMIN) */}
+                  {isAdminAuthenticated && serverSummary && (
+                    <div className="space-y-3">
+                      <h4 className="font-mono-tech text-xs uppercase tracking-widest text-[#C7A56B]">
+                        PostgreSQL Admin Overview
+                      </h4>
+                      <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+                        <div className="p-3 rounded-lg bg-[#0B0B0B] border border-white/10">
+                          <div className="text-[#858585]">Total</div>
+                          <div className="font-mono-tech text-lg mt-0.5">
+                            {serverSummary.totalBookings}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-lg bg-[#0B0B0B] border border-white/10">
+                          <div className="text-[#858585]">Pending</div>
+                          <div className="font-mono-tech text-lg text-amber-300 mt-0.5">
+                            {serverSummary.pendingBookings}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-lg bg-[#0B0B0B] border border-white/10">
+                          <div className="text-[#858585]">Confirmed</div>
+                          <div className="font-mono-tech text-lg text-emerald-300 mt-0.5">
+                            {serverSummary.confirmedBookings}
+                          </div>
+                        </div>
+                        <div className="p-3 rounded-lg bg-[#0B0B0B] border border-white/10">
+                          <div className="text-[#858585]">Verified Revenue</div>
+                          <div className="font-mono-tech text-lg text-[#C7A56B] mt-0.5">
+                            ₹{serverSummary.verifiedRevenueInr}
+                          </div>
+                        </div>
+                      </div>
+
+                      {serverBookings && serverBookings.length > 0 && (
+                        <div className="space-y-2.5 pt-2">
+                          {serverBookings.slice(0, 8).map((sb) => (
+                            <div
+                              key={sb.id}
+                              className="p-3.5 rounded-lg bg-[#0B0B0B] border border-white/10 text-xs space-y-2"
+                            >
+                              <div className="flex flex-wrap items-center justify-between gap-2">
+                                <div>
+                                  <span className="font-mono-tech text-[#C7A56B] font-semibold">
+                                    {sb.bookingNumber}
+                                  </span>{' '}
+                                  · {sb.customer?.fullName} ({sb.customer?.phone})
+                                </div>
+                                <span className="px-2 py-0.5 rounded bg-white/10 font-mono-tech text-[10px]">
+                                  {sb.bookingStatus} · {sb.paymentStatus}
+                                </span>
+                              </div>
+                              <div className="flex flex-wrap gap-2">
+                                {sb.bookingStatus === 'PENDING' && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const res = await adminApi.updateBookingStatus(sb.id, {
+                                        bookingStatus: 'CONFIRMED',
+                                      });
+                                      setServerBookings((prev) =>
+                                        prev
+                                          ? prev.map((item) =>
+                                              item.id === sb.id ? { ...item, ...res.booking } : item
+                                            )
+                                          : prev
+                                      );
+                                    }}
+                                    className="px-3 py-1 rounded bg-[#C7A56B] text-[#0B0B0B] font-semibold cursor-pointer"
+                                  >
+                                    Confirm
+                                  </button>
+                                )}
+                                {sb.payments?.some((p) => p.status === 'ADVANCE_PENDING') && (
+                                  <button
+                                    type="button"
+                                    onClick={async () => {
+                                      const pendingP = sb.payments!.find(
+                                        (p) => p.status === 'ADVANCE_PENDING'
+                                      );
+                                      if (!pendingP) return;
+                                      await adminApi.verifyPayment(pendingP.id, { verified: true });
+                                      const refreshed = await adminApi.listBookings();
+                                      setServerBookings(refreshed);
+                                    }}
+                                    className="px-3 py-1 rounded bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 cursor-pointer"
+                                  >
+                                    Verify Payment
+                                  </button>
+                                )}
+                              </div>
+                            </div>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {/* Locally Recorded Bookings (from this browser) */}
                   {localBookings.length > 0 && (
                     <div className="space-y-3">
