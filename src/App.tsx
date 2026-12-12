@@ -1,6 +1,8 @@
-import { lazy, Suspense, useState } from 'react';
+import { lazy, Suspense, useEffect, useState } from 'react';
 import { MotionConfig } from 'framer-motion';
+import { io } from 'socket.io-client';
 import { AdminAndFeedbackModal } from './components/AdminAndFeedbackModal';
+import { AuthAndAccountModal } from './components/AuthAndAccountModal';
 import { BookingSection } from './components/BookingSection';
 import { FaqSection } from './components/FaqSection';
 import { Footer } from './components/Footer';
@@ -13,6 +15,13 @@ import { PackagesSection } from './components/PackagesSection';
 import { TrustAndTestimonials } from './components/TrustAndTestimonials';
 import { CarStudio } from './components/studio/CarStudio';
 import { CAR_COLORS, TRAVEL_RULES } from './config/pricing';
+import {
+  SOCKET_BASE_URL,
+  getAccessToken,
+  notificationsApi,
+  tryRefreshSession,
+  type ApiUser,
+} from './lib/api';
 import { getTodayDateString } from './lib/booking';
 import {
   addNotification,
@@ -74,6 +83,8 @@ export function App() {
   const [packageTier, setPackageTier] = useState<PackageTier>('tier2');
   const [extras, setExtras] = useState<ExtraId[]>([]);
   const [modalMode, setModalMode] = useState<'admin' | 'feedback' | null>(null);
+  const [accountModalOpen, setAccountModalOpen] = useState(false);
+  const [authUser, setAuthUser] = useState<ApiUser | null>(null);
   const [showIntro, setShowIntro] = useState<boolean>(() => !prefersReducedMotion());
 
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
@@ -92,6 +103,89 @@ export function App() {
     distanceKm: TRAVEL_RULES.defaultDistanceKm,
     bannerText: '',
   });
+
+  // Restore backend session silently if available
+  useEffect(() => {
+    tryRefreshSession()
+      .then((res) => {
+        if (res?.user) {
+          setAuthUser(res.user);
+        }
+      })
+      .catch(() => {});
+  }, []);
+
+  // Connect Socket.IO & sync persistent notifications when signed in
+  useEffect(() => {
+    if (!authUser) return;
+    const token = getAccessToken();
+    if (!token) return;
+
+    notificationsApi
+      .list()
+      .then((res) => {
+        const mapped: AppNotification[] = res.items.map((n) => ({
+          notification_id: n.id,
+          user_id: n.userId,
+          audience: n.audience === 'ADMIN' ? 'admin' : 'customer',
+          title: n.title,
+          message: n.message,
+          notification_type: n.type.toLowerCase() as AppNotification['notification_type'],
+          related_booking_id: n.relatedBookingId ?? 'COW',
+          is_read: n.isRead,
+          created_at: n.createdAt,
+          dedupe_key: `server:${n.id}`,
+        }));
+        if (mapped.length > 0) {
+          setNotifications((prev) => {
+            const existingIds = new Set(prev.map((p) => p.notification_id));
+            const merged = [...mapped.filter((m) => !existingIds.has(m.notification_id)), ...prev];
+            return merged;
+          });
+        }
+      })
+      .catch(() => {});
+
+    const socket = io(SOCKET_BASE_URL, {
+      auth: { token },
+      withCredentials: true,
+      reconnectionAttempts: 3,
+    });
+
+    socket.on('notification:created', (incoming: {
+      id: string;
+      userId: string;
+      audience: 'ADMIN' | 'CUSTOMER';
+      title: string;
+      message: string;
+      type: string;
+      relatedBookingId?: string | null;
+      isRead: boolean;
+      createdAt: string;
+    }) => {
+      const nextItem: AppNotification = {
+        notification_id: incoming.id,
+        user_id: incoming.userId,
+        audience: incoming.audience === 'ADMIN' ? 'admin' : 'customer',
+        title: incoming.title,
+        message: incoming.message,
+        notification_type: incoming.type.toLowerCase() as AppNotification['notification_type'],
+        related_booking_id: incoming.relatedBookingId ?? 'COW',
+        is_read: incoming.isRead,
+        created_at: incoming.createdAt,
+        dedupe_key: `server:${incoming.id}`,
+      };
+      setNotifications((prev) =>
+        prev.some((p) => p.notification_id === nextItem.notification_id)
+          ? prev
+          : [nextItem, ...prev]
+      );
+    });
+
+    return () => {
+      socket.disconnect();
+    };
+  }, [authUser]);
 
   const scrollTo = (id: string) => {
     const el = document.getElementById(id);
@@ -276,6 +370,8 @@ export function App() {
       <div className="min-h-screen bg-[#0B0B0B] text-[#F5F1E9]">
         <Navbar
           onBookNow={() => scrollTo('booking')}
+          onOpenAccount={() => setAccountModalOpen(true)}
+          authUser={authUser}
           notifications={notifications}
           onMarkNotificationRead={(id) =>
             setNotifications((prev) => markNotificationRead(prev, id))
@@ -335,6 +431,8 @@ export function App() {
             customer={customer}
             onCustomerChange={setCustomer}
             onBookingDispatched={handleBookingDispatched}
+            authUser={authUser}
+            onRequestLogin={() => setAccountModalOpen(true)}
           />
 
           <FaqSection />
@@ -348,6 +446,7 @@ export function App() {
         <AdminAndFeedbackModal
           mode={modalMode}
           onClose={() => setModalMode(null)}
+          authUser={authUser}
           notifications={notifications}
           localBookings={localBookings}
           onMarkRead={(id) =>
@@ -361,6 +460,13 @@ export function App() {
           }
           onStaffAction={handleStaffAction}
           onFeedbackSubmitted={handleFeedbackSubmitted}
+        />
+
+        <AuthAndAccountModal
+          open={accountModalOpen}
+          onClose={() => setAccountModalOpen(false)}
+          user={authUser}
+          onAuthChange={(u) => setAuthUser(u)}
         />
 
         {showIntro && (

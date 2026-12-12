@@ -1,0 +1,572 @@
+import crypto from 'crypto';
+import request from 'supertest';
+
+// Stateful in-memory Prisma store for deterministic API integration tests
+const db = {
+  users: [] as any[],
+  refreshTokens: [] as any[],
+  packages: [
+    {
+      id: 'cpkg12345678901234567890',
+      occasion: 'BIRTHDAY',
+      tier: 'TIER1',
+      name: 'Basic',
+      subtitle: 'Essential',
+      inclusions: ['Ribbon', 'Balloons'],
+      isRecommended: false,
+      isActive: true,
+      sortOrder: 1,
+      prices: [{ id: 'cpr1', packageId: 'cpkg12345678901234567890', carType: 'SEDAN', price: 1499 }],
+    },
+  ] as any[],
+  extras: [
+    {
+      id: 'cext12345678901234567890',
+      serviceId: 'EXTRA_BALLOON_BUNCH',
+      name: 'Extra Balloon Bunch',
+      description: '12 extra balloons',
+      price: 299,
+      isActive: true,
+    },
+  ] as any[],
+  slots: [] as any[],
+  bookings: [] as any[],
+  payments: [] as any[],
+  notifications: [] as any[],
+  auditLogs: [] as any[],
+  webhookEvents: [] as any[],
+};
+
+let seq = 1;
+const nextCuid = (prefix = 'cmock') => `${prefix}${String(seq++).padStart(20, '0')}`;
+
+const mockPrisma: any = {
+  $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
+    const sql = strings.join(' ');
+    if (sql.includes('SELECT 1')) return [{ '?column?': 1 }];
+    if (sql.includes('UPDATE "AvailabilitySlot"') && sql.includes('"currentBookings" + 1')) {
+      const slotId = values[0];
+      const slot = db.slots.find((s) => s.id === slotId);
+      if (slot && slot.isActive && !slot.isBlackout && slot.currentBookings < slot.maxBookings) {
+        slot.currentBookings += 1;
+        return [slot];
+      }
+      return [];
+    }
+    return [];
+  }),
+  $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
+    const sql = strings.join(' ');
+    if (sql.includes('GREATEST(0, "currentBookings" - 1)')) {
+      const slotId = values[0];
+      const slot = db.slots.find((s) => s.id === slotId);
+      if (slot) slot.currentBookings = Math.max(0, slot.currentBookings - 1);
+    }
+    return 1;
+  }),
+  $transaction: jest.fn(async (arg: any) => {
+    if (typeof arg === 'function') return arg(mockPrisma);
+    return Promise.all(arg);
+  }),
+  user: {
+    findFirst: jest.fn(async ({ where }: any) => {
+      if (where?.OR) {
+        return (
+          db.users.find((u) =>
+            where.OR.some((c: any) =>
+              (c.email && u.email === c.email) || (c.phone && u.phone === c.phone)
+            )
+          ) ?? null
+        );
+      }
+      if (where?.email) return db.users.find((u) => u.email === where.email) ?? null;
+      if (where?.phone) return db.users.find((u) => u.phone === where.phone) ?? null;
+      return null;
+    }),
+    findUnique: jest.fn(async ({ where }: any) => {
+      if (where.id) return db.users.find((u) => u.id === where.id) ?? null;
+      if (where.email) return db.users.find((u) => u.email === where.email) ?? null;
+      return null;
+    }),
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      db.users.filter((u) => {
+        if (where?.role && u.role !== where.role) return false;
+        if (where?.isActive !== undefined && u.isActive !== where.isActive) return false;
+        return true;
+      })
+    ),
+    count: jest.fn(async ({ where }: any = {}) =>
+      db.users.filter((u) => (!where?.role || u.role === where.role)).length
+    ),
+    create: jest.fn(async ({ data }: any) => {
+      const user = { id: nextCuid('cusr'), createdAt: new Date(), updatedAt: new Date(), ...data };
+      db.users.push(user);
+      return user;
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const u = db.users.find((x) => x.id === where.id);
+      Object.assign(u, data, { updatedAt: new Date() });
+      return u;
+    }),
+  },
+  refreshToken: {
+    create: jest.fn(async ({ data }: any) => {
+      const rt = { id: nextCuid('crt'), revokedAt: null, ...data };
+      db.refreshTokens.push(rt);
+      return rt;
+    }),
+    findUnique: jest.fn(async ({ where, include }: any) => {
+      const rt = db.refreshTokens.find((x) => x.token === where.token);
+      if (!rt) return null;
+      return include?.user
+        ? { ...rt, user: db.users.find((u) => u.id === rt.userId) }
+        : rt;
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const rt = db.refreshTokens.find((x) => x.id === where.id);
+      Object.assign(rt, data);
+      return rt;
+    }),
+    updateMany: jest.fn(async ({ where, data }: any) => {
+      let count = 0;
+      for (const rt of db.refreshTokens) {
+        if ((!where.token || rt.token === where.token) && (!where.userId || rt.userId === where.userId)) {
+          Object.assign(rt, data);
+          count++;
+        }
+      }
+      return { count };
+    }),
+  },
+  decorationPackage: {
+    findUnique: jest.fn(async ({ where }: any) => {
+      const occ = where?.occasion_tier?.occasion;
+      const tier = where?.occasion_tier?.tier;
+      return db.packages.find((p) => p.occasion === occ && p.tier === tier) ?? null;
+    }),
+    findMany: jest.fn(async () => db.packages),
+  },
+  extraService: {
+    findMany: jest.fn(async ({ where }: any = {}) => {
+      if (where?.serviceId?.in) {
+        return db.extras.filter((e) => where.serviceId.in.includes(e.serviceId));
+      }
+      return db.extras;
+    }),
+  },
+  availabilitySlot: {
+    findMany: jest.fn(async ({ where }: any = {}) => {
+      const targetIso = where?.date?.toISOString?.()?.slice(0, 10);
+      return db.slots.filter((s) => !targetIso || s.date.toISOString().slice(0, 10) === targetIso);
+    }),
+    findFirst: jest.fn(async () => null),
+    create: jest.fn(async ({ data }: any) => {
+      const slot = { id: nextCuid('cslt'), createdAt: new Date(), updatedAt: new Date(), ...data };
+      db.slots.push(slot);
+      return slot;
+    }),
+  },
+  booking: {
+    findUnique: jest.fn(async ({ where, include }: any) => {
+      const b = db.bookings.find(
+        (x) => (where.id && x.id === where.id) || (where.bookingNumber && x.bookingNumber === where.bookingNumber)
+      );
+      if (!b) return null;
+      if (!include) return b;
+      return {
+        ...b,
+        customer: db.users.find((u) => u.id === b.customerId),
+        package: db.packages.find((p) => p.id === b.packageId),
+        payments: db.payments.filter((p) => p.bookingId === b.id),
+        items: [],
+        reviews: [],
+      };
+    }),
+    findFirst: jest.fn(async ({ where }: any) =>
+      db.bookings.find((x) => x.id === where.id && (!where.customerId || x.customerId === where.customerId)) ?? null
+    ),
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      db.bookings
+        .filter((b) => (!where?.customerId || b.customerId === where.customerId))
+        .map((b) => ({
+          ...b,
+          customer: db.users.find((u) => u.id === b.customerId),
+          package: db.packages.find((p) => p.id === b.packageId),
+          payments: db.payments.filter((p) => p.bookingId === b.id),
+        }))
+    ),
+    count: jest.fn(async ({ where }: any = {}) =>
+      db.bookings.filter((b) => {
+        if (where?.customerId && b.customerId !== where.customerId) return false;
+        if (where?.bookingStatus && b.bookingStatus !== where.bookingStatus) return false;
+        return true;
+      }).length
+    ),
+    create: jest.fn(async ({ data }: any) => {
+      const { items: _items, payments: nestedPayments, ...rest } = data;
+      const b = { id: nextCuid('cbkg'), createdAt: new Date(), updatedAt: new Date(), ...rest };
+      db.bookings.push(b);
+      if (nestedPayments?.create) {
+        const p = { id: nextCuid('cpay'), bookingId: b.id, createdAt: new Date(), updatedAt: new Date(), ...nestedPayments.create };
+        db.payments.push(p);
+      }
+      return {
+        ...b,
+        package: db.packages.find((p) => p.id === b.packageId),
+        items: [],
+        payments: db.payments.filter((p) => p.bookingId === b.id),
+      };
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const b = db.bookings.find((x) => x.id === where.id);
+      Object.assign(b, data, { updatedAt: new Date() });
+      return b;
+    }),
+  },
+  payment: {
+    findFirst: jest.fn(async ({ where }: any) =>
+      db.payments.find(
+        (p) =>
+          (!where.id || p.id === where.id) &&
+          (!where.bookingId || p.bookingId === where.bookingId) &&
+          (!where.gatewayOrderId || p.gatewayOrderId === where.gatewayOrderId)
+      ) ?? null
+    ),
+    findUnique: jest.fn(async ({ where, include }: any) => {
+      const p = db.payments.find((x) => x.id === where.id);
+      if (!p) return null;
+      return include?.booking
+        ? { ...p, booking: db.bookings.find((b) => b.id === p.bookingId) }
+        : p;
+    }),
+    create: jest.fn(async ({ data }: any) => {
+      const p = { id: nextCuid('cpay'), createdAt: new Date(), updatedAt: new Date(), ...data };
+      db.payments.push(p);
+      return p;
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const p = db.payments.find((x) => x.id === where.id);
+      Object.assign(p, data, { updatedAt: new Date() });
+      return p;
+    }),
+    count: jest.fn(async ({ where }: any = {}) =>
+      db.payments.filter((p) => (!where?.status || p.status === where.status)).length
+    ),
+    aggregate: jest.fn(async () => ({ _sum: { amount: 0 } })),
+  },
+  notification: {
+    findUnique: jest.fn(async ({ where }: any) =>
+      db.notifications.find((n) => n.dedupeKey === where.dedupeKey) ?? null
+    ),
+    findFirst: jest.fn(async ({ where }: any) =>
+      db.notifications.find((n) => n.id === where.id && n.userId === where.userId) ?? null
+    ),
+    findMany: jest.fn(async ({ where }: any) =>
+      db.notifications.filter((n) => n.userId === where.userId)
+    ),
+    count: jest.fn(async ({ where }: any) =>
+      db.notifications.filter(
+        (n) => n.userId === where.userId && (where.isRead === undefined || n.isRead === where.isRead)
+      ).length
+    ),
+    create: jest.fn(async ({ data }: any) => {
+      const n = { id: nextCuid('cntf'), isRead: false, createdAt: new Date(), ...data };
+      db.notifications.push(n);
+      return n;
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const n = db.notifications.find((x) => x.id === where.id);
+      Object.assign(n, data);
+      return n;
+    }),
+    updateMany: jest.fn(async ({ where, data }: any) => {
+      let count = 0;
+      for (const n of db.notifications) {
+        if (n.userId === where.userId && !n.isRead) {
+          Object.assign(n, data);
+          count++;
+        }
+      }
+      return { count };
+    }),
+    delete: jest.fn(async ({ where }: any) => {
+      const idx = db.notifications.findIndex((n) => n.id === where.id);
+      if (idx >= 0) db.notifications.splice(idx, 1);
+    }),
+  },
+  auditLog: {
+    create: jest.fn(async ({ data }: any) => {
+      const a = { id: nextCuid('caud'), createdAt: new Date(), ...data };
+      db.auditLogs.push(a);
+      return a;
+    }),
+  },
+  paymentWebhookEvent: {
+    findUnique: jest.fn(async ({ where }: any) =>
+      db.webhookEvents.find((e) => e.eventId === where.eventId) ?? null
+    ),
+    create: jest.fn(async ({ data }: any) => {
+      const e = { id: nextCuid('cwhk'), processedAt: new Date(), ...data };
+      db.webhookEvents.push(e);
+      return e;
+    }),
+  },
+};
+
+jest.mock('../src/config/database', () => ({
+  prisma: mockPrisma,
+  connectDatabase: jest.fn(),
+  disconnectDatabase: jest.fn(),
+  checkDatabaseHealth: jest.fn(async () => true),
+}));
+
+import { createApp } from '../src/app';
+
+const app = createApp();
+
+describe('Celebration on Wheels Backend API Integration', () => {
+  let customerAToken = '';
+  let customerBToken = '';
+  let adminToken = '';
+  let bookingId = '';
+  let paymentId = '';
+
+  const futureDate = (() => {
+    const d = new Date(Date.now() + 7 * 24 * 60 * 60 * 1000);
+    // Shift to a Wednesday so weekday deterministic
+    while (d.getDay() !== 3) d.setDate(d.getDate() + 1);
+    return d.toISOString().slice(0, 10);
+  })();
+
+  it('GET /api/v1/health returns ok and database connected', async () => {
+    const res = await request(app).get('/api/v1/health');
+    expect(res.status).toBe(200);
+    expect(res.body.success).toBe(true);
+    expect(res.body.data.database).toBe('connected');
+  });
+
+  it('supports signup, login (email & phone), and rejects invalid credentials', async () => {
+    const signupA = await request(app).post('/api/v1/auth/signup').send({
+      fullName: 'Aarav Patel',
+      email: 'aarav@example.com',
+      phone: '9876543210',
+      password: 'Password@123',
+      confirmPassword: 'Password@123',
+    });
+    expect(signupA.status).toBe(201);
+    expect(signupA.body.data.accessToken).toBeDefined();
+    expect(signupA.body.data.user.passwordHash).toBeUndefined();
+    customerAToken = signupA.body.data.accessToken;
+
+    const signupB = await request(app).post('/api/v1/auth/signup').send({
+      fullName: 'Riya Shah',
+      email: 'riya@example.com',
+      phone: '9876543211',
+      password: 'Password@123',
+      confirmPassword: 'Password@123',
+    });
+    expect(signupB.status).toBe(201);
+    customerBToken = signupB.body.data.accessToken;
+
+    // Login using phone number
+    const phoneLogin = await request(app).post('/api/v1/auth/login').send({
+      identifier: '9876543210',
+      password: 'Password@123',
+    });
+    expect(phoneLogin.status).toBe(200);
+    expect(phoneLogin.body.data.accessToken).toBeDefined();
+
+    // Invalid password
+    const badLogin = await request(app).post('/api/v1/auth/login').send({
+      identifier: 'aarav@example.com',
+      password: 'WrongPassword@1',
+    });
+    expect(badLogin.status).toBe(401);
+  });
+
+  it('blocks unauthorized access and enforces customer vs admin permissions', async () => {
+    const unauth = await request(app).get('/api/v1/bookings');
+    expect(unauth.status).toBe(401);
+
+    const customerAdminAttempt = await request(app)
+      .get('/api/v1/admin/dashboard')
+      .set('Authorization', `Bearer ${customerAToken}`);
+    expect(customerAdminAttempt.status).toBe(403);
+
+    // Promote an admin user in DB and login
+    await request(app).post('/api/v1/auth/signup').send({
+      fullName: 'Admin User',
+      email: 'admin@example.com',
+      phone: '9316138553',
+      password: 'Password@123',
+      confirmPassword: 'Password@123',
+    });
+    const adminRow = db.users.find((u) => u.email === 'admin@example.com');
+    adminRow.role = 'ADMIN';
+
+    const adminLogin = await request(app).post('/api/v1/auth/login').send({
+      identifier: 'admin@example.com',
+      password: 'Password@123',
+    });
+    adminToken = adminLogin.body.data.accessToken;
+
+    const adminDashboard = await request(app)
+      .get('/api/v1/admin/dashboard')
+      .set('Authorization', `Bearer ${adminToken}`);
+    expect(adminDashboard.status).toBe(200);
+    expect(adminDashboard.body.data.summary).toBeDefined();
+  });
+
+  it('creates a booking with server-computed pricing and enforces double-booking prevention', async () => {
+    const res = await request(app)
+      .post('/api/v1/bookings')
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({
+        occasion: 'birthday',
+        carType: 'sedan',
+        packageTier: 'tier1',
+        extras: ['extra-balloon-bunch'],
+        bookingDate: futureDate,
+        preferredTime: '14:00',
+        fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+        distanceKm: 12, // 4 km extra -> ₹40
+      });
+
+    expect(res.status).toBe(201);
+    const b = res.body.data.booking;
+    bookingId = b.id;
+    expect(b.bookingNumber).toMatch(/^COW-[A-Z0-9]{6}$/);
+    // Birthday Basic Sedan (1499) + Extra balloon (299) + 4km*10 (40) = 1838
+    expect(b.subtotal).toBe(1838);
+    expect(b.totalAmount).toBe(1838);
+    expect(b.advanceAmount).toBe(Math.round(1838 * 0.3));
+
+    // Customer B cannot read Customer A's booking
+    const crossRead = await request(app)
+      .get(`/api/v1/bookings/${bookingId}`)
+      .set('Authorization', `Bearer ${customerBToken}`);
+    expect(crossRead.status).toBe(404);
+
+    // Exhaust remaining slot capacity (default maxBookings = 3 -> 2 more allowed, 4th rejected!)
+    for (let i = 0; i < 2; i += 1) {
+      const ok = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerBToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '14:00',
+          fullAddress: '10 SG Highway, Near Iscon Mega Mall, Ahmedabad',
+          distanceKm: 5,
+        });
+      expect(ok.status).toBe(201);
+    }
+
+    const overbooked = await request(app)
+      .post('/api/v1/bookings')
+      .set('Authorization', `Bearer ${customerBToken}`)
+      .send({
+        occasion: 'birthday',
+        carType: 'sedan',
+        packageTier: 'tier1',
+        extras: [],
+        bookingDate: futureDate,
+        preferredTime: '14:00',
+        fullAddress: '10 SG Highway, Near Iscon Mega Mall, Ahmedabad',
+        distanceKm: 5,
+      });
+    expect(overbooked.status).toBe(409);
+  });
+
+  it('keeps manual UTR unverified until staff verification and verifies Razorpay HMAC signature', async () => {
+    const orderRes = await request(app)
+      .post('/api/v1/payments/orders')
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({
+        bookingId,
+        amount: 551,
+        paymentMethod: 'UPI',
+      });
+    expect(orderRes.status).toBe(201);
+    paymentId = orderRes.body.data.payment.id;
+
+    // Manual UTR submission MUST NOT verify payment automatically
+    const manualRes = await request(app)
+      .post('/api/v1/payments/verify')
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({
+        bookingId,
+        paymentId,
+        upiTransactionId: 'UTR432198765432',
+      });
+    expect(manualRes.status).toBe(200);
+    expect(manualRes.body.data.verified).toBe(false);
+    expect(manualRes.body.data.verificationMode).toBe('PENDING_STAFF_VERIFICATION');
+
+    // Invalid Razorpay signature fails
+    const badSig = await request(app)
+      .post('/api/v1/payments/verify')
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({
+        bookingId,
+        paymentId,
+        razorpayOrderId: 'order_test_1',
+        razorpayPaymentId: 'pay_test_1',
+        razorpaySignature: 'deadbeef',
+      });
+    expect(badSig.status).toBe(400);
+
+    // Valid Admin manual verification succeeds and logs audit
+    const staffVerify = await request(app)
+      .patch(`/api/v1/admin/payments/${paymentId}/verify`)
+      .set('Authorization', `Bearer ${adminToken}`)
+      .send({ verified: true, notes: 'Verified in bank statement' });
+    expect(staffVerify.status).toBe(200);
+    expect(staffVerify.body.data.payment.status).toBe('ADVANCE_PAID');
+    expect(db.auditLogs.some((a) => a.action === 'PAYMENT_VERIFIED')).toBe(true);
+
+    // Valid Razorpay HMAC signature also verifies
+    const sig = crypto
+      .createHmac('sha256', process.env.RAZORPAY_KEY_SECRET!)
+      .update('order_test_2|pay_test_2')
+      .digest('hex');
+    const goodSig = await request(app)
+      .post('/api/v1/payments/verify')
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({
+        bookingId,
+        paymentId,
+        razorpayOrderId: 'order_test_2',
+        razorpayPaymentId: 'pay_test_2',
+        razorpaySignature: sig,
+      });
+    expect(goodSig.status).toBe(200);
+    expect(goodSig.body.data.verified).toBe(true);
+  });
+
+  it('enforces notification access control and supports booking cancellation', async () => {
+    const notifsA = await request(app)
+      .get('/api/v1/notifications')
+      .set('Authorization', `Bearer ${customerAToken}`);
+    expect(notifsA.status).toBe(200);
+    expect(notifsA.body.data.length).toBeGreaterThan(0);
+
+    const notifAId = notifsA.body.data[0].id;
+    // Customer B cannot mark Customer A's notification read
+    const crossReadNotif = await request(app)
+      .patch(`/api/v1/notifications/${notifAId}/read`)
+      .set('Authorization', `Bearer ${customerBToken}`);
+    expect(crossReadNotif.status).toBe(404);
+
+    // Customer A cancels booking -> releases slot capacity
+    const cancelRes = await request(app)
+      .post(`/api/v1/bookings/${bookingId}/cancel`)
+      .set('Authorization', `Bearer ${customerAToken}`)
+      .send({ cancellationReason: 'Plans changed due to family travel' });
+    expect(cancelRes.status).toBe(200);
+    expect(cancelRes.body.data.booking.bookingStatus).toBe('CANCELLED');
+  });
+});

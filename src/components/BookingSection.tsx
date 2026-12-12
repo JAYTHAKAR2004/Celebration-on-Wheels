@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useState } from 'react';
 import { QRCodeSVG } from 'qrcode.react';
 import {
   AlertCircle,
@@ -20,6 +20,13 @@ import {
   getOccasionConfig,
   getPackageConfig,
 } from '../config/pricing';
+import {
+  ApiClientError,
+  availabilityApi,
+  bookingsApi,
+  type ApiAvailabilitySlot,
+  type ApiUser,
+} from '../lib/api';
 import {
   buildUpiDeepLink,
   buildWhatsAppBookingMessage,
@@ -52,6 +59,8 @@ interface BookingSectionProps {
   customer: CustomerDetails;
   onCustomerChange: (next: CustomerDetails) => void;
   onBookingDispatched?: (record: LocalBookingRecord) => void;
+  authUser?: ApiUser | null;
+  onRequestLogin?: () => void;
 }
 
 const STEPS = [
@@ -74,6 +83,8 @@ export function BookingSection({
   customer,
   onCustomerChange,
   onBookingDispatched,
+  authUser = null,
+  onRequestLogin,
 }: BookingSectionProps) {
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
   const [showErrors, setShowErrors] = useState(false);
@@ -81,6 +92,37 @@ export function BookingSection({
   const [upiTxnId, setUpiTxnId] = useState('');
   const [whatsappConsent, setWhatsappConsent] = useState(true);
   const [copiedMsg, setCopiedMsg] = useState(false);
+  const [slots, setSlots] = useState<ApiAvailabilitySlot[] | null>(null);
+  const [apiSubmitting, setApiSubmitting] = useState(false);
+  const [apiSavedBookingNumber, setApiSavedBookingNumber] = useState<string | null>(null);
+  const [apiError, setApiError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!customer.bookingDate) return;
+    let cancelled = false;
+    availabilityApi
+      .getSlots(customer.bookingDate)
+      .then((res) => {
+        if (!cancelled) setSlots(res.slots);
+      })
+      .catch(() => {
+        if (!cancelled) setSlots(null);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [customer.bookingDate]);
+
+  const matchingSlot = useMemo(() => {
+    if (!slots || !customer.preferredTime) return null;
+    return (
+      slots.find(
+        (s) =>
+          customer.preferredTime >= s.startTime &&
+          customer.preferredTime < s.endTime
+      ) ?? null
+    );
+  }, [slots, customer.preferredTime]);
 
   const occasionCfg = getOccasionConfig(occasion);
   const packageCfg = getPackageConfig(occasion, packageTier);
@@ -163,6 +205,41 @@ export function BookingSection({
       setTimeout(() => setCopiedMsg(false), 2000);
     } catch {
       // Clipboard API unavailable
+    }
+  };
+
+  const handleSaveToBackend = async () => {
+    if (!authUser) {
+      onRequestLogin?.();
+      return;
+    }
+    setApiSubmitting(true);
+    setApiError(null);
+    try {
+      const res = await bookingsApi.create({
+        occasion,
+        carType,
+        carColor: carColor.name,
+        packageTier,
+        extras,
+        bookingDate: customer.bookingDate,
+        preferredTime: customer.preferredTime,
+        fullAddress: customer.address.trim(),
+        distanceKm: customer.distanceKm,
+        bannerMessage: customer.bannerText.trim() || undefined,
+        customizationData: { carColorHex: carColor.hex },
+        upiTransactionId: upiTxnId.trim() || undefined,
+      });
+      setBookingId(res.booking.bookingNumber);
+      setApiSavedBookingNumber(res.booking.bookingNumber);
+    } catch (err) {
+      setApiError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Backend API unavailable — you can still dispatch via WhatsApp below.'
+      );
+    } finally {
+      setApiSubmitting(false);
     }
   };
 
@@ -389,6 +466,26 @@ export function BookingSection({
                   </div>
                 </div>
 
+                {/* Live Slot Availability Banner (when backend connected) */}
+                {matchingSlot && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
+                      matchingSlot.isAvailable
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-300'
+                    }`}
+                  >
+                    <span>
+                      Slot {matchingSlot.startTime}–{matchingSlot.endTime}:{' '}
+                      {matchingSlot.isAvailable
+                        ? `${matchingSlot.remainingCapacity} of ${matchingSlot.maxBookings} slots available`
+                        : matchingSlot.isBlackout
+                          ? 'Blackout date/slot'
+                          : 'Slot fully booked'}
+                    </span>
+                  </div>
+                )}
+
                 <div className="pt-4 flex items-center justify-between">
                   <button
                     type="button"
@@ -601,6 +698,26 @@ export function BookingSection({
                   </div>
                 </div>
 
+                {/* Live Slot Availability Banner (when backend connected) */}
+                {matchingSlot && (
+                  <div
+                    className={`p-3 rounded-lg border text-xs flex items-center justify-between ${
+                      matchingSlot.isAvailable
+                        ? 'bg-emerald-500/10 border-emerald-500/30 text-emerald-300'
+                        : 'bg-red-500/10 border-red-500/30 text-red-300'
+                    }`}
+                  >
+                    <span>
+                      Slot {matchingSlot.startTime}–{matchingSlot.endTime}:{' '}
+                      {matchingSlot.isAvailable
+                        ? `${matchingSlot.remainingCapacity} of ${matchingSlot.maxBookings} slots available`
+                        : matchingSlot.isBlackout
+                          ? 'Blackout date/slot'
+                          : 'Slot fully booked'}
+                    </span>
+                  </div>
+                )}
+
                 <div className="pt-4 flex items-center justify-between">
                   <button
                     type="button"
@@ -727,6 +844,56 @@ export function BookingSection({
                     reminder updates on WhatsApp (+91 {customer.whatsappNumber || '...'}).
                   </span>
                 </label>
+
+                {/* Backend Account Booking Status / Action */}
+                <div className="p-4 rounded-lg bg-[#151515] border border-white/10 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <div className="text-xs">
+                      <div className="font-semibold text-[#F5F1E9]">
+                        {authUser
+                          ? `Signed in as ${authUser.fullName}`
+                          : 'Want to track this booking in your account?'}
+                      </div>
+                      <div className="text-[#858585] mt-0.5">
+                        {authUser
+                          ? 'Save directly to PostgreSQL with server-side slot reservation.'
+                          : 'Sign in to save bookings to your dashboard, or dispatch via WhatsApp below.'}
+                      </div>
+                    </div>
+                    {authUser ? (
+                      <button
+                        type="button"
+                        disabled={apiSubmitting || Boolean(apiSavedBookingNumber)}
+                        onClick={handleSaveToBackend}
+                        className="px-4 py-2 rounded-lg bg-[#C7A56B] hover:bg-[#D5B57D] text-[#0B0B0B] text-xs font-semibold cursor-pointer disabled:opacity-60"
+                      >
+                        {apiSavedBookingNumber
+                          ? `Saved (${apiSavedBookingNumber})`
+                          : apiSubmitting
+                            ? 'Saving...'
+                            : 'Submit to Account'}
+                      </button>
+                    ) : (
+                      onRequestLogin && (
+                        <button
+                          type="button"
+                          onClick={onRequestLogin}
+                          className="px-4 py-2 rounded-lg border border-[#C7A56B]/50 text-[#C7A56B] text-xs font-medium hover:bg-[#C7A56B]/10 cursor-pointer"
+                        >
+                          Sign In / Sign Up
+                        </button>
+                      )
+                    )}
+                  </div>
+                  {apiError && (
+                    <p className="text-xs text-red-400">{apiError}</p>
+                  )}
+                  {apiSavedBookingNumber && (
+                    <p className="text-xs text-emerald-300">
+                      Booking {apiSavedBookingNumber} saved to database with server-verified pricing.
+                    </p>
+                  )}
+                </div>
 
                 {/* Important Confirmation Notice */}
                 <div className="p-4 rounded-lg bg-[#C7A56B]/10 border border-[#C7A56B]/40 flex items-start gap-3">
