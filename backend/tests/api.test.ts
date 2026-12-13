@@ -569,4 +569,79 @@ describe('Celebration on Wheels Backend API Integration', () => {
     expect(cancelRes.status).toBe(200);
     expect(cancelRes.body.data.booking.bookingStatus).toBe('CANCELLED');
   });
+
+  describe('GET /api/v1/availability & OpenAPI Spec', () => {
+    it('returns 400 VALIDATION_ERROR when date query parameter is missing', async () => {
+      const res = await request(app).get('/api/v1/availability');
+      expect(res.status).toBe(400);
+      expect(res.body.success).toBe(false);
+      expect(res.body.error.code).toBe('VALIDATION_ERROR');
+      expect(res.body.error.details?.['query.date']).toContain('Required');
+    });
+
+    it('returns 400 VALIDATION_ERROR when date query parameter has an invalid format', async () => {
+      for (const badDate of ['20-12-2026', '2026/12/20', 'not-a-date', '']) {
+        const res = await request(app)
+          .get('/api/v1/availability')
+          .query({ date: badDate });
+        expect(res.status).toBe(400);
+        expect(res.body.success).toBe(false);
+        expect(res.body.error.code).toBe('VALIDATION_ERROR');
+        expect(res.body.error.details?.['query.date']).toContain(
+          'Date must be in YYYY-MM-DD format'
+        );
+      }
+    });
+
+    it('returns 200 with operating slots when a valid YYYY-MM-DD date is provided', async () => {
+      const res = await request(app)
+        .get('/api/v1/availability')
+        .query({ date: '2026-12-20' });
+      expect(res.status).toBe(200);
+      expect(res.body.success).toBe(true);
+      expect(res.body.data.date).toBe('2026-12-20');
+      expect(Array.isArray(res.body.data.slots)).toBe(true);
+      expect(res.body.data.slots.length).toBeGreaterThan(0);
+      expect(res.body.data.slots[0]).toEqual(
+        expect.objectContaining({
+          date: '2026-12-20',
+          startTime: expect.any(String),
+          endTime: expect.any(String),
+          maxBookings: expect.any(Number),
+          currentBookings: expect.any(Number),
+          remainingCapacity: expect.any(Number),
+          isActive: expect.any(Boolean),
+          isBlackout: expect.any(Boolean),
+          isAvailable: expect.any(Boolean),
+        })
+      );
+    });
+
+    it('documents date as a required query parameter with format date and responses in /api/docs.json', async () => {
+      const res = await request(app).get('/api/docs.json');
+      expect(res.status).toBe(200);
+
+      const availabilityGet = res.body?.paths?.['/availability']?.get;
+      expect(availabilityGet).toBeDefined();
+
+      const dateParam = availabilityGet.parameters?.find(
+        (p: any) => p.name === 'date' && p.in === 'query'
+      );
+      expect(dateParam).toBeDefined();
+      expect(dateParam.required).toBe(true);
+      expect(dateParam.example).toBe('2026-12-20');
+      expect(dateParam.schema).toEqual(
+        expect.objectContaining({
+          type: 'string',
+          format: 'date',
+          example: '2026-12-20',
+        })
+      );
+
+      expect(availabilityGet.responses?.['200']).toBeDefined();
+      expect(availabilityGet.responses?.['400']).toBeDefined();
+      expect(availabilityGet.responses?.['429']).toBeDefined();
+      expect(availabilityGet.responses?.['500']).toBeDefined();
+    });
+  });
 });
