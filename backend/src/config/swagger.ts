@@ -24,6 +24,37 @@ export const swaggerSpec = swaggerJsdoc({
         },
       },
       schemas: {
+        AvailabilitySlot: {
+          type: 'object',
+          required: [
+            'date',
+            'startTime',
+            'endTime',
+            'maxBookings',
+            'currentBookings',
+            'remainingCapacity',
+            'isActive',
+            'isBlackout',
+            'isAvailable',
+          ],
+          properties: {
+            id: {
+              type: 'string',
+              description: 'Database slot ID when persisted; omitted for default unpersisted operating slots.',
+              example: 'cm1slot000000000000000001',
+            },
+            date: { type: 'string', format: 'date', example: '2026-12-20' },
+            startTime: { type: 'string', example: '09:00' },
+            endTime: { type: 'string', example: '12:00' },
+            maxBookings: { type: 'integer', example: 3 },
+            currentBookings: { type: 'integer', example: 0 },
+            remainingCapacity: { type: 'integer', example: 3 },
+            isActive: { type: 'boolean', example: true },
+            isBlackout: { type: 'boolean', example: false },
+            blackoutReason: { type: 'string', nullable: true, example: null },
+            isAvailable: { type: 'boolean', example: true },
+          },
+        },
         ErrorResponse: {
           type: 'object',
           properties: {
@@ -174,7 +205,108 @@ export const swaggerSpec = swaggerJsdoc({
         get: {
           tags: ['Availability'],
           summary: 'Check available time slots for a date',
-          responses: { 200: { description: 'Available slots' } },
+          description:
+            'Returns all operating time slots and remaining booking capacity for the specified date (`YYYY-MM-DD`).',
+          parameters: [
+            {
+              name: 'date',
+              in: 'query',
+              required: true,
+              description: 'Target booking date in YYYY-MM-DD format.',
+              example: '2026-12-20',
+              schema: {
+                type: 'string',
+                format: 'date',
+                pattern: '^\\d{4}-\\d{2}-\\d{2}$',
+                example: '2026-12-20',
+              },
+            },
+          ],
+          responses: {
+            200: {
+              description: 'Available time slots for the requested date',
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['success', 'data'],
+                    properties: {
+                      success: { type: 'boolean', example: true },
+                      data: {
+                        type: 'object',
+                        required: ['date', 'slots'],
+                        properties: {
+                          date: {
+                            type: 'string',
+                            format: 'date',
+                            example: '2026-12-20',
+                          },
+                          slots: {
+                            type: 'array',
+                            items: {
+                              $ref: '#/components/schemas/AvailabilitySlot',
+                            },
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            400: {
+              description: 'Validation error when `date` is missing or not in YYYY-MM-DD format',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                  examples: {
+                    missingDate: {
+                      summary: 'Missing required date query parameter',
+                      value: {
+                        success: false,
+                        error: {
+                          code: 'VALIDATION_ERROR',
+                          message: 'Validation failed',
+                          details: {
+                            'query.date': ['Required'],
+                          },
+                        },
+                      },
+                    },
+                    invalidDateFormat: {
+                      summary: 'Invalid date format',
+                      value: {
+                        success: false,
+                        error: {
+                          code: 'VALIDATION_ERROR',
+                          message: 'Validation failed',
+                          details: {
+                            'query.date': ['Date must be in YYYY-MM-DD format'],
+                          },
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+            429: {
+              description: 'Too many requests (rate limit exceeded)',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+            500: {
+              description: 'Internal server error',
+              content: {
+                'application/json': {
+                  schema: { $ref: '#/components/schemas/ErrorResponse' },
+                },
+              },
+            },
+          },
         },
       },
       '/reviews': {
