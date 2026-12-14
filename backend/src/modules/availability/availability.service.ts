@@ -75,7 +75,8 @@ export async function getAvailabilityForDate(dateStr: string) {
 export async function reserveAvailabilitySlotTx(
   tx: Prisma.TransactionClient,
   dateStr: string,
-  preferredTime: string
+  preferredTime: string,
+  slotId?: string
 ): Promise<AvailabilitySlot> {
   const dateOnly = toDateOnlyUtc(dateStr);
 
@@ -85,42 +86,53 @@ export async function reserveAvailabilitySlotTx(
     orderBy: { startTime: 'asc' },
   });
 
-  let targetSlot = existingSlots.find(
-    (s) => preferredTime >= s.startTime && preferredTime < s.endTime
-  );
+  let targetSlot: AvailabilitySlot | undefined;
 
-  if (!targetSlot) {
-    // Check if an explicit full-day blackout marker exists (00:00-23:59)
-    const fullDayBlackout = existingSlots.find(
-      (s) => s.isBlackout && s.startTime === '00:00' && s.endTime === '23:59'
-    );
-    if (fullDayBlackout) {
+  if (slotId) {
+    targetSlot = existingSlots.find((s) => s.id === slotId);
+    if (!targetSlot) {
       throw new AvailabilityError(
-        fullDayBlackout.blackoutReason || 'Selected date is unavailable (blackout date)'
+        'Selected availability slot does not exist for the requested date'
       );
     }
+  } else {
+    targetSlot = existingSlots.find(
+      (s) => preferredTime >= s.startTime && preferredTime < s.endTime
+    );
 
-    const window = findSlotWindowForTime(preferredTime);
-    try {
-      targetSlot = await tx.availabilitySlot.create({
-        data: {
-          date: dateOnly,
-          startTime: window.startTime,
-          endTime: window.endTime,
-          maxBookings: window.maxBookings,
-          currentBookings: 0,
-          isActive: true,
-          isBlackout: false,
-        },
-      });
-    } catch {
-      targetSlot = (await tx.availabilitySlot.findFirst({
-        where: {
-          date: dateOnly,
-          startTime: window.startTime,
-          endTime: window.endTime,
-        },
-      })) ?? undefined;
+    if (!targetSlot) {
+      // Check if an explicit full-day blackout marker exists (00:00-23:59)
+      const fullDayBlackout = existingSlots.find(
+        (s) => s.isBlackout && s.startTime === '00:00' && s.endTime === '23:59'
+      );
+      if (fullDayBlackout) {
+        throw new AvailabilityError(
+          fullDayBlackout.blackoutReason || 'Selected date is unavailable (blackout date)'
+        );
+      }
+
+      const window = findSlotWindowForTime(preferredTime);
+      try {
+        targetSlot = await tx.availabilitySlot.create({
+          data: {
+            date: dateOnly,
+            startTime: window.startTime,
+            endTime: window.endTime,
+            maxBookings: window.maxBookings,
+            currentBookings: 0,
+            isActive: true,
+            isBlackout: false,
+          },
+        });
+      } catch {
+        targetSlot = (await tx.availabilitySlot.findFirst({
+          where: {
+            date: dateOnly,
+            startTime: window.startTime,
+            endTime: window.endTime,
+          },
+        })) ?? undefined;
+      }
     }
   }
 

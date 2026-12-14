@@ -140,6 +140,9 @@ const mockPrisma: any = {
   },
   decorationPackage: {
     findUnique: jest.fn(async ({ where }: any) => {
+      if (where?.id) {
+        return db.packages.find((p) => p.id === where.id) ?? null;
+      }
       const occ = where?.occasion_tier?.occasion;
       const tier = where?.occasion_tier?.tier;
       return db.packages.find((p) => p.occasion === occ && p.tier === tier) ?? null;
@@ -158,6 +161,10 @@ const mockPrisma: any = {
     findMany: jest.fn(async ({ where }: any = {}) => {
       const targetIso = where?.date?.toISOString?.()?.slice(0, 10);
       return db.slots.filter((s) => !targetIso || s.date.toISOString().slice(0, 10) === targetIso);
+    }),
+    findUnique: jest.fn(async ({ where }: any) => {
+      if (where?.id) return db.slots.find((s) => s.id === where.id) ?? null;
+      return null;
     }),
     findFirst: jest.fn(async () => null),
     create: jest.fn(async ({ data }: any) => {
@@ -642,6 +649,284 @@ describe('Celebration on Wheels Backend API Integration', () => {
       expect(availabilityGet.responses?.['400']).toBeDefined();
       expect(availabilityGet.responses?.['429']).toBeDefined();
       expect(availabilityGet.responses?.['500']).toBeDefined();
+    });
+  });
+
+  describe('Phase 1: Strict Validation, Customization Limits & Optional packageId/slotId', () => {
+    it('rejects impossible calendar dates such as 2026-02-31 across availability, quote, and create', async () => {
+      const availRes = await request(app)
+        .get('/api/v1/availability')
+        .query({ date: '2026-02-31' });
+      expect(availRes.status).toBe(400);
+      expect(availRes.body.error.details?.['query.date']).toContain('Invalid calendar date');
+
+      const quoteRes = await request(app).post('/api/v1/bookings/quote').send({
+        occasion: 'birthday',
+        carType: 'sedan',
+        packageTier: 'tier1',
+        extras: [],
+        distanceKm: 5,
+        bookingDate: '2026-02-31',
+        preferredTime: '14:00',
+      });
+      expect(quoteRes.status).toBe(400);
+      expect(quoteRes.body.error.details?.['body.bookingDate']).toContain('Invalid calendar date');
+
+      const bookingRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: '2026-04-31',
+          preferredTime: '14:00',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+        });
+      expect(bookingRes.status).toBe(400);
+      expect(bookingRes.body.error.details?.['body.bookingDate']).toContain('Invalid calendar date');
+    });
+
+    it('rejects invalid 24-hour times such as 25:99 and 24:00', async () => {
+      for (const badTime of ['25:99', '24:00', '14:60']) {
+        const quoteRes = await request(app).post('/api/v1/bookings/quote').send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          distanceKm: 5,
+          bookingDate: futureDate,
+          preferredTime: badTime,
+        });
+        expect(quoteRes.status).toBe(400);
+        expect(quoteRes.body.error.details?.['body.preferredTime']).toContain(
+          'Invalid 24-hour time (must be between 00:00 and 23:59)'
+        );
+      }
+
+      const bookingRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '25:99',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+        });
+      expect(bookingRes.status).toBe(400);
+    });
+
+    it('enforces maximum input lengths and safe customizationData structure limits', async () => {
+      const longInputsRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '18:30',
+          carColor: 'X'.repeat(61),
+          landmark: 'L'.repeat(201),
+          fullAddress: 'A'.repeat(501),
+          bannerMessage: 'B'.repeat(201),
+          upiTransactionId: 'U'.repeat(101),
+          distanceKm: 5,
+        });
+      expect(longInputsRes.status).toBe(400);
+      expect(longInputsRes.body.error.details?.['body.carColor']).toBeDefined();
+      expect(longInputsRes.body.error.details?.['body.landmark']).toBeDefined();
+      expect(longInputsRes.body.error.details?.['body.fullAddress']).toBeDefined();
+      expect(longInputsRes.body.error.details?.['body.bannerMessage']).toBeDefined();
+      expect(longInputsRes.body.error.details?.['body.upiTransactionId']).toBeDefined();
+
+      // Excessive nesting depth (> 3)
+      const deepCustomizationRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '18:30',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+          customizationData: { l2: { l3: { l4: { tooDeep: true } } } },
+        });
+      expect(deepCustomizationRes.status).toBe(400);
+      expect(
+        deepCustomizationRes.body.error.details?.['body.customizationData.l2.l3.l4']?.[0]
+      ).toContain('maximum nesting depth');
+
+      // Too many keys (> 30)
+      const manyKeys: Record<string, string> = {};
+      for (let i = 0; i < 31; i += 1) manyKeys[`k${i}`] = 'v';
+      const manyKeysRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '18:30',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+          customizationData: manyKeys,
+        });
+      expect(manyKeysRes.status).toBe(400);
+      expect(manyKeysRes.body.error.details?.['body.customizationData']?.[0]).toContain(
+        'maximum of 30 keys'
+      );
+
+      // Forbidden __proto__ / constructor keys sent in raw JSON
+      const protoPayload = JSON.stringify({
+        occasion: 'birthday',
+        carType: 'sedan',
+        packageTier: 'tier1',
+        extras: [],
+        bookingDate: futureDate,
+        preferredTime: '18:30',
+        fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+        distanceKm: 5,
+      }).replace(
+        '"distanceKm":5',
+        '"distanceKm":5,"customizationData":{"__proto__":{"polluted":true}}'
+      );
+      const protoRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .set('Content-Type', 'application/json')
+        .send(protoPayload);
+      expect(protoRes.status).toBe(400);
+
+      // Oversized payload (> 8192 bytes)
+      const hugePayload: Record<string, string> = {};
+      for (let i = 0; i < 20; i += 1) hugePayload[`field_${i}`] = 'x'.repeat(450);
+      const hugeRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: futureDate,
+          preferredTime: '18:30',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+          customizationData: hugePayload,
+        });
+      expect(hugeRes.status).toBe(400);
+      expect(hugeRes.body.error.details?.['body.customizationData']?.[0]).toContain(
+        'maximum size of 8192 bytes'
+      );
+    });
+
+    it('supports optional packageId and slotId while rejecting mismatched inputs', async () => {
+      // Quote using packageId without occasion/packageTier
+      const quoteByPkg = await request(app).post('/api/v1/bookings/quote').send({
+        packageId: 'cpkg12345678901234567890',
+        carType: 'sedan',
+        extras: ['extra-balloon-bunch'],
+        distanceKm: 5,
+        bookingDate: futureDate,
+        preferredTime: '18:30',
+      });
+      expect(quoteByPkg.status).toBe(200);
+      expect(quoteByPkg.body.data.pricing.packagePrice).toBe(1499);
+      expect(quoteByPkg.body.data.pricing.extrasTotal).toBe(299);
+
+      // Reject mismatched packageId + occasion
+      const mismatchPkg = await request(app).post('/api/v1/bookings/quote').send({
+        packageId: 'cpkg12345678901234567890',
+        occasion: 'wedding',
+        carType: 'sedan',
+        distanceKm: 5,
+        bookingDate: futureDate,
+        preferredTime: '18:30',
+      });
+      expect(mismatchPkg.status).toBe(400);
+
+      // Seed an explicit slotId on a distinct Wednesday so availability has an id
+      const otherWed = (() => {
+        const d = new Date(`${futureDate}T00:00:00.000Z`);
+        d.setUTCDate(d.getUTCDate() + 7);
+        return d.toISOString().slice(0, 10);
+      })();
+      const explicitSlotId = 'cslt99999999999999999999';
+      db.slots.push({
+        id: explicitSlotId,
+        date: new Date(`${otherWed}T00:00:00.000Z`),
+        startTime: '15:00',
+        endTime: '18:00',
+        maxBookings: 3,
+        currentBookings: 0,
+        isActive: true,
+        isBlackout: false,
+      });
+
+      // Reject slotId with mismatched bookingDate
+      const wrongDateRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          packageId: 'cpkg12345678901234567890',
+          carType: 'sedan',
+          extras: [],
+          bookingDate: futureDate,
+          slotId: explicitSlotId,
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+        });
+      expect(wrongDateRes.status).toBe(400);
+
+      // Reject slotId with out-of-window preferredTime
+      const wrongWindowRes = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          packageId: 'cpkg12345678901234567890',
+          carType: 'sedan',
+          extras: [],
+          bookingDate: otherWed,
+          slotId: explicitSlotId,
+          preferredTime: '10:00',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+        });
+      expect(wrongWindowRes.status).toBe(400);
+
+      // Create booking using packageId + slotId without preferredTime or occasion/packageTier
+      const createByIds = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          packageId: 'cpkg12345678901234567890',
+          carType: 'sedan',
+          carColor: 'Champagne Gold',
+          extras: [],
+          bookingDate: otherWed,
+          slotId: explicitSlotId,
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          landmark: 'Opp. Rajpath Club',
+          distanceKm: 5,
+          customizationData: { carColorHex: '#C7A56B', nested: { tags: ['gold'] } },
+        });
+      expect(createByIds.status).toBe(201);
+      expect(createByIds.body.data.booking.occasion).toBe('BIRTHDAY');
+      expect(createByIds.body.data.booking.bookingTime).toBe('15:00');
+      expect(createByIds.body.data.booking.availabilitySlotId).toBe(explicitSlotId);
     });
   });
 });
