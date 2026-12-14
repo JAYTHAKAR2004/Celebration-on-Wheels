@@ -13,6 +13,13 @@ import {
   ADVANCE_PERCENT,
 } from '../constants/pricing';
 import { Prisma } from '@prisma/client';
+import {
+  getIstDayOfWeek,
+  getTodayIstDateString,
+  isValid24HourTime,
+  isValidCalendarDate,
+  parseIstDateTime,
+} from '../utils/datetime';
 
 export type OccasionType = 'birthday' | 'anniversary' | 'wedding' | 'new-baby';
 export type CarType = 'sedan' | 'suv' | 'tata-tiago' | 'wagonr' | 'suzuki-celerio-gl';
@@ -84,40 +91,11 @@ export interface CarModelInfo {
 }
 
 /**
- * Parse local date and time (matches frontend logic)
- */
-function parseLocalDateTime(bookingDate: string, preferredTime: string): Date | null {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(bookingDate)) return null;
-  const [y, m, d] = bookingDate.split('-').map(Number);
-
-  let hour = 12;
-  let minute = 0;
-  if (/^\d{2}:\d{2}$/.test(preferredTime)) {
-    const [hh, mm] = preferredTime.split(':').map(Number);
-    if (hh >= 0 && hh <= 23 && mm >= 0 && mm <= 59) {
-      hour = hh;
-      minute = mm;
-    }
-  }
-
-  const date = new Date(y, m - 1, d, hour, minute, 0, 0);
-  if (
-    date.getFullYear() !== y ||
-    date.getMonth() !== m - 1 ||
-    date.getDate() !== d
-  ) {
-    return null;
-  }
-  return date;
-}
-
-/**
- * Check if booking date is weekend (Saturday or Sunday)
+ * Check if booking date is weekend (Saturday or Sunday) in IST
  */
 function isWeekendDate(bookingDate: string): boolean {
-  const parsed = parseLocalDateTime(bookingDate, '12:00');
-  if (!parsed) return false;
-  const day = parsed.getDay();
+  const day = getIstDayOfWeek(bookingDate);
+  if (day === null) return false;
   return day === 0 || day === 6; // 0 = Sunday, 6 = Saturday
 }
 
@@ -125,7 +103,7 @@ function isWeekendDate(bookingDate: string): boolean {
  * Check if preferred time is late night (10 PM - 6 AM)
  */
 function isLateNightTime(preferredTime: string): boolean {
-  if (!/^\d{2}:\d{2}$/.test(preferredTime)) return false;
+  if (!isValid24HourTime(preferredTime)) return false;
   const [hour] = preferredTime.split(':').map(Number);
   return (
     hour >= SURCHARGE_RATES.LATE_NIGHT_START_HOUR ||
@@ -134,15 +112,15 @@ function isLateNightTime(preferredTime: string): boolean {
 }
 
 /**
- * Check if booking is urgent (< 3 hours notice)
+ * Check if booking is urgent (< 3 hours notice) in Asia/Kolkata
  */
 function isUrgentBooking(
   bookingDate: string,
   preferredTime: string,
   now: Date = new Date()
 ): boolean {
-  if (!/^\d{2}:\d{2}$/.test(preferredTime)) return false;
-  const scheduled = parseLocalDateTime(bookingDate, preferredTime);
+  if (!isValid24HourTime(preferredTime)) return false;
+  const scheduled = parseIstDateTime(bookingDate, preferredTime);
   if (!scheduled) return false;
   const diffMs = scheduled.getTime() - now.getTime();
   const diffHours = diffMs / (1000 * 60 * 60);
@@ -394,18 +372,16 @@ export function validatePricingInput(input: PricingInput): { valid: boolean; err
 
   if (!/^\d{4}-\d{2}-\d{2}$/.test(input.bookingDate)) {
     errors.push('Booking date must be in YYYY-MM-DD format');
+  } else if (!isValidCalendarDate(input.bookingDate)) {
+    errors.push('Invalid calendar date');
+  } else if (input.bookingDate < getTodayIstDateString(input.now ?? new Date())) {
+    errors.push('Booking date cannot be in the past');
   }
 
   if (!/^\d{2}:\d{2}$/.test(input.preferredTime)) {
     errors.push('Preferred time must be in HH:mm format');
-  }
-
-  // Check if booking date is in the past
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  const bookingDateObj = new Date(input.bookingDate + 'T00:00:00');
-  if (bookingDateObj < today) {
-    errors.push('Booking date cannot be in the past');
+  } else if (!isValid24HourTime(input.preferredTime)) {
+    errors.push('Invalid 24-hour time (must be between 00:00 and 23:59)');
   }
 
   return {

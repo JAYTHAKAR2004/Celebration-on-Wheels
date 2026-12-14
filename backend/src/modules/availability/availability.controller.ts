@@ -2,13 +2,12 @@ import type { NextFunction, Request, Response } from 'express';
 import { z } from 'zod';
 import { validate } from '../../middleware/validate.middleware';
 import { successResponse } from '../../utils/response';
+import { calendarDateSchema } from '../../validators/booking.validator';
 import * as availabilityService from './availability.service';
 
 export const getAvailabilityQuerySchema = z.object({
   query: z.object({
-    date: z
-      .string()
-      .regex(/^\d{4}-\d{2}-\d{2}$/, 'Date must be in YYYY-MM-DD format'),
+    date: calendarDateSchema('Date must be in YYYY-MM-DD format'),
   }),
 });
 

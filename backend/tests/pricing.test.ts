@@ -2,7 +2,14 @@ import {
   calculatePricing,
   generateBookingNumber,
   getPackagePrice,
+  validatePricingInput,
 } from '../src/services/pricing.service';
+import {
+  isValid24HourTime,
+  isValidCalendarDate,
+  parseIstDateTime,
+} from '../src/utils/datetime';
+import { assertFutureSlot } from '../src/modules/bookings/bookings.service';
 
 describe('Backend Pricing Service', () => {
   it('returns exact catalog prices across all occasions and car types', () => {
@@ -108,5 +115,75 @@ describe('Backend Pricing Service', () => {
   it('generates COW-XXXXXX booking numbers', () => {
     const id = generateBookingNumber();
     expect(id).toMatch(/^COW-[A-Z0-9]{6}$/);
+  });
+
+  it('strictly validates real calendar dates and 24-hour times', () => {
+    expect(isValidCalendarDate('2026-02-31')).toBe(false);
+    expect(isValidCalendarDate('2026-02-29')).toBe(false); // 2026 is non-leap
+    expect(isValidCalendarDate('2026-04-31')).toBe(false);
+    expect(isValidCalendarDate('2026-13-01')).toBe(false);
+    expect(isValidCalendarDate('2028-02-29')).toBe(true); // 2028 is leap year
+
+    expect(isValid24HourTime('25:99')).toBe(false);
+    expect(isValid24HourTime('24:00')).toBe(false);
+    expect(isValid24HourTime('12:60')).toBe(false);
+    expect(isValid24HourTime('00:00')).toBe(true);
+    expect(isValid24HourTime('23:59')).toBe(true);
+
+    const invalidDateAndTime = validatePricingInput({
+      occasion: 'birthday',
+      carType: 'sedan',
+      packageTier: 'tier1',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-02-31',
+      preferredTime: '25:99',
+      now: new Date('2026-01-01T00:00:00.000Z'),
+    });
+    expect(invalidDateAndTime.valid).toBe(false);
+    expect(invalidDateAndTime.errors).toContain('Invalid calendar date');
+    expect(invalidDateAndTime.errors).toContain(
+      'Invalid 24-hour time (must be between 00:00 and 23:59)'
+    );
+  });
+
+  it('computes urgent surcharge and future-slot checks explicitly in Asia/Kolkata (UTC+05:30)', () => {
+    // 2026-12-20 10:00 IST == 2026-12-20T04:30:00.000Z
+    const istInstant = parseIstDateTime('2026-12-20', '10:00');
+    expect(istInstant?.toISOString()).toBe('2026-12-20T04:30:00.000Z');
+
+    // 2 hours prior in UTC -> urgent (+20%) must apply regardless of host OS timezone
+    const urgentQuote = calculatePricing({
+      occasion: 'birthday',
+      carType: 'sedan',
+      packageTier: 'tier1',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-12-20', // Sunday (+15% weekend)
+      preferredTime: '10:00',
+      now: new Date('2026-12-20T02:30:00.000Z'),
+    });
+    expect(urgentQuote.surcharges.map((s) => s.id)).toEqual(['weekend', 'urgent']);
+
+    // 4 hours prior in UTC -> not urgent
+    const normalQuote = calculatePricing({
+      occasion: 'birthday',
+      carType: 'sedan',
+      packageTier: 'tier1',
+      extras: [],
+      distanceKm: 5,
+      bookingDate: '2026-12-20',
+      preferredTime: '10:00',
+      now: new Date('2026-12-20T00:30:00.000Z'),
+    });
+    expect(normalQuote.surcharges.map((s) => s.id)).toEqual(['weekend']);
+
+    // assertFutureSlot accepts 1 minute prior in IST, rejects past IST instant
+    expect(() =>
+      assertFutureSlot('2026-12-20', '10:00', new Date('2026-12-20T04:29:00.000Z'))
+    ).not.toThrow();
+    expect(() =>
+      assertFutureSlot('2026-12-20', '10:00', new Date('2026-12-20T04:32:00.000Z'))
+    ).toThrow('Booking date and time cannot be in the past');
   });
 });
