@@ -43,20 +43,83 @@ const nextCuid = (prefix = 'cmock') => `${prefix}${String(seq++).padStart(20, '0
 const mockPrisma: any = {
   $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
     const sql = strings.join(' ');
-    if (sql.includes('SELECT 1')) return [{ '?column?': 1 }];
+    if (sql.includes('FROM "Booking"') && sql.includes('FOR UPDATE')) {
+      if (sql.includes('"customerId" =')) {
+        const [bookingId, customerId] = values;
+        const b = db.bookings.find((x) => x.id === bookingId && x.customerId === customerId);
+        return b ? [b] : [];
+      }
+      const [bookingId] = values;
+      const b = db.bookings.find((x) => x.id === bookingId);
+      return b ? [b] : [];
+    }
     if (sql.includes('UPDATE "AvailabilitySlot"') && sql.includes('"currentBookings" + 1')) {
       const slotId = values[0];
+      const dateOnly = values[1];
+      const preferredTime = values[2];
       const slot = db.slots.find((s) => s.id === slotId);
-      if (slot && slot.isActive && !slot.isBlackout && slot.currentBookings < slot.maxBookings) {
+      if (!slot) return [];
+      const slotIso = slot.date.toISOString().slice(0, 10);
+      const targetIso = dateOnly instanceof Date ? dateOnly.toISOString().slice(0, 10) : slotIso;
+      const inWindow =
+        !preferredTime ||
+        (preferredTime >= slot.startTime &&
+          (preferredTime < slot.endTime ||
+            (slot.endTime === '23:59' && preferredTime === '23:59')));
+      const hasBlackout = db.slots.some((b) => {
+        if (!b.isBlackout || b.date.toISOString().slice(0, 10) !== slotIso) return false;
+        if (b.startTime === '00:00' && b.endTime === '23:59') return true;
+        return (
+          Boolean(preferredTime) &&
+          preferredTime >= b.startTime &&
+          (preferredTime < b.endTime || (b.endTime === '23:59' && preferredTime === '23:59'))
+        );
+      });
+      if (
+        slotIso === targetIso &&
+        inWindow &&
+        !hasBlackout &&
+        slot.isActive &&
+        !slot.isBlackout &&
+        slot.currentBookings < slot.maxBookings
+      ) {
         slot.currentBookings += 1;
         return [slot];
       }
       return [];
     }
+    if (sql.trim() === 'SELECT 1') return [{ '?column?': 1 }];
     return [];
   }),
   $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
     const sql = strings.join(' ');
+    if (sql.includes('INSERT INTO "AvailabilitySlot"')) {
+      const [id, dateOnly, startTime, endTime, maxBookings] = values;
+      const targetIso = dateOnly.toISOString().slice(0, 10);
+      const exists = db.slots.some(
+        (s) =>
+          s.date.toISOString().slice(0, 10) === targetIso &&
+          s.startTime === startTime &&
+          s.endTime === endTime
+      );
+      if (!exists) {
+        db.slots.push({
+          id,
+          date: dateOnly,
+          startTime,
+          endTime,
+          maxBookings,
+          currentBookings: 0,
+          isActive: true,
+          isBlackout: false,
+          blackoutReason: null,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        return 1;
+      }
+      return 0;
+    }
     if (sql.includes('GREATEST(0, "currentBookings" - 1)')) {
       const slotId = values[0];
       const slot = db.slots.find((s) => s.id === slotId);
@@ -160,13 +223,28 @@ const mockPrisma: any = {
   availabilitySlot: {
     findMany: jest.fn(async ({ where }: any = {}) => {
       const targetIso = where?.date?.toISOString?.()?.slice(0, 10);
-      return db.slots.filter((s) => !targetIso || s.date.toISOString().slice(0, 10) === targetIso);
+      return db.slots.filter((s) => {
+        if (targetIso && s.date.toISOString().slice(0, 10) !== targetIso) return false;
+        if (where?.isBlackout !== undefined && s.isBlackout !== where.isBlackout) return false;
+        return true;
+      });
     }),
     findUnique: jest.fn(async ({ where }: any) => {
       if (where?.id) return db.slots.find((s) => s.id === where.id) ?? null;
       return null;
     }),
-    findFirst: jest.fn(async () => null),
+    findFirst: jest.fn(async ({ where }: any = {}) => {
+      const targetIso = where?.date?.toISOString?.()?.slice(0, 10);
+      return (
+        db.slots.find((s) => {
+          if (targetIso && s.date.toISOString().slice(0, 10) !== targetIso) return false;
+          if (where?.startTime && s.startTime !== where.startTime) return false;
+          if (where?.endTime && s.endTime !== where.endTime) return false;
+          if (where?.isBlackout !== undefined && s.isBlackout !== where.isBlackout) return false;
+          return true;
+        }) ?? null
+      );
+    }),
     create: jest.fn(async ({ data }: any) => {
       const slot = { id: nextCuid('cslt'), createdAt: new Date(), updatedAt: new Date(), ...data };
       db.slots.push(slot);

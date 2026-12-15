@@ -1,6 +1,7 @@
+import crypto from 'crypto';
 import type { AvailabilitySlot, Prisma } from '@prisma/client';
 import { prisma } from '../../config/database';
-import { AvailabilityError } from '../../utils/errors';
+import { AvailabilityError, ValidationError } from '../../utils/errors';
 
 export const OPERATING_SLOTS = [
   { startTime: '09:00', endTime: '12:00', maxBookings: 3 },
@@ -15,13 +16,28 @@ export function toDateOnlyUtc(dateStr: string): Date {
   return new Date(`${dateStr}T00:00:00.000Z`);
 }
 
+export function isTimeWithinSlotWindow(
+  time: string,
+  startTime: string,
+  endTime: string
+): boolean {
+  return (
+    time >= startTime &&
+    (time < endTime || (endTime === '23:59' && time === '23:59'))
+  );
+}
+
+function generateSlotCuid(): string {
+  return `c${crypto.randomBytes(12).toString('hex')}`;
+}
+
 export function findSlotWindowForTime(preferredTime: string): {
   startTime: string;
   endTime: string;
   maxBookings: number;
 } {
   for (const s of OPERATING_SLOTS) {
-    if (preferredTime >= s.startTime && preferredTime < s.endTime) {
+    if (isTimeWithinSlotWindow(preferredTime, s.startTime, s.endTime)) {
       return { ...s };
     }
   }
@@ -68,9 +84,69 @@ export async function getAvailabilityForDate(dateStr: string) {
   }));
 }
 
+async function diagnoseSlotReservationFailureTx(
+  tx: Prisma.TransactionClient,
+  dateStr: string,
+  dateOnly: Date,
+  preferredTime: string,
+  targetSlotId: string
+): Promise<never> {
+  const slot = await tx.availabilitySlot.findUnique({
+    where: { id: targetSlotId },
+  });
+
+  if (!slot || slot.date.toISOString().slice(0, 10) !== dateStr) {
+    throw new AvailabilityError(
+      'Selected availability slot does not exist for the requested date'
+    );
+  }
+
+  if (!isTimeWithinSlotWindow(preferredTime, slot.startTime, slot.endTime)) {
+    throw new ValidationError(
+      `Preferred time ${preferredTime} is outside selected slot window (${slot.startTime}-${slot.endTime})`
+    );
+  }
+
+  if (slot.isBlackout) {
+    throw new AvailabilityError(
+      slot.blackoutReason || 'Selected time slot is blacked out'
+    );
+  }
+
+  const blackouts = await tx.availabilitySlot.findMany({
+    where: { date: dateOnly, isBlackout: true },
+  });
+
+  const fullDay = blackouts.find(
+    (b) => b.startTime === '00:00' && b.endTime === '23:59'
+  );
+  if (fullDay) {
+    throw new AvailabilityError(
+      fullDay.blackoutReason || 'Selected date is unavailable (blackout date)'
+    );
+  }
+
+  const overlap = blackouts.find((b) =>
+    isTimeWithinSlotWindow(preferredTime, b.startTime, b.endTime)
+  );
+  if (overlap) {
+    throw new AvailabilityError(
+      overlap.blackoutReason || 'Selected time slot is blacked out'
+    );
+  }
+
+  if (!slot.isActive) {
+    throw new AvailabilityError('Selected time slot is currently closed');
+  }
+
+  throw new AvailabilityError(
+    'Selected time slot is fully booked. Please choose another time.'
+  );
+}
+
 /**
  * Atomically reserves an availability slot inside a Prisma transaction
- * to prevent double-booking under concurrent requests.
+ * to prevent double-booking and 25P02 aborted transactions under concurrent requests.
  */
 export async function reserveAvailabilitySlotTx(
   tx: Prisma.TransactionClient,
@@ -79,91 +155,140 @@ export async function reserveAvailabilitySlotTx(
   slotId?: string
 ): Promise<AvailabilitySlot> {
   const dateOnly = toDateOnlyUtc(dateStr);
-
-  // Check if any blackout covers the entire date or matching window
-  const existingSlots = await tx.availabilitySlot.findMany({
-    where: { date: dateOnly },
-    orderBy: { startTime: 'asc' },
-  });
-
-  let targetSlot: AvailabilitySlot | undefined;
+  let targetSlotId: string;
 
   if (slotId) {
-    targetSlot = existingSlots.find((s) => s.id === slotId);
-    if (!targetSlot) {
+    targetSlotId = slotId;
+  } else {
+    const existingSlots = await tx.availabilitySlot.findMany({
+      where: { date: dateOnly },
+      orderBy: { startTime: 'asc' },
+    });
+
+    const fullDayBlackout = existingSlots.find(
+      (s) => s.isBlackout && s.startTime === '00:00' && s.endTime === '23:59'
+    );
+    if (fullDayBlackout) {
       throw new AvailabilityError(
-        'Selected availability slot does not exist for the requested date'
+        fullDayBlackout.blackoutReason || 'Selected date is unavailable (blackout date)'
       );
     }
-  } else {
-    targetSlot = existingSlots.find(
-      (s) => preferredTime >= s.startTime && preferredTime < s.endTime
+
+    const windowBlackout = existingSlots.find(
+      (s) => s.isBlackout && isTimeWithinSlotWindow(preferredTime, s.startTime, s.endTime)
+    );
+    if (windowBlackout) {
+      throw new AvailabilityError(
+        windowBlackout.blackoutReason || 'Selected time slot is blacked out'
+      );
+    }
+
+    let targetSlot = existingSlots.find(
+      (s) => !s.isBlackout && isTimeWithinSlotWindow(preferredTime, s.startTime, s.endTime)
     );
 
     if (!targetSlot) {
-      // Check if an explicit full-day blackout marker exists (00:00-23:59)
-      const fullDayBlackout = existingSlots.find(
-        (s) => s.isBlackout && s.startTime === '00:00' && s.endTime === '23:59'
-      );
-      if (fullDayBlackout) {
-        throw new AvailabilityError(
-          fullDayBlackout.blackoutReason || 'Selected date is unavailable (blackout date)'
-        );
-      }
-
       const window = findSlotWindowForTime(preferredTime);
-      try {
-        targetSlot = await tx.availabilitySlot.create({
-          data: {
-            date: dateOnly,
-            startTime: window.startTime,
-            endTime: window.endTime,
-            maxBookings: window.maxBookings,
-            currentBookings: 0,
-            isActive: true,
-            isBlackout: false,
-          },
-        });
-      } catch {
-        targetSlot = (await tx.availabilitySlot.findFirst({
+      const candidateId = generateSlotCuid();
+
+      // Conflict-safe insert: unique violations become a silent no-op without aborting the PG transaction (no 25P02)
+      await tx.$executeRaw`
+        INSERT INTO "AvailabilitySlot" (
+          "id",
+          "date",
+          "startTime",
+          "endTime",
+          "maxBookings",
+          "currentBookings",
+          "isActive",
+          "isBlackout",
+          "createdAt",
+          "updatedAt"
+        )
+        VALUES (
+          ${candidateId},
+          ${dateOnly}::date,
+          ${window.startTime},
+          ${window.endTime},
+          ${window.maxBookings},
+          0,
+          true,
+          false,
+          NOW(),
+          NOW()
+        )
+        ON CONFLICT ("date", "startTime", "endTime") DO NOTHING;
+      `;
+
+      // Separate statement so READ COMMITTED sees whichever concurrent transaction won the insert
+      targetSlot =
+        (await tx.availabilitySlot.findFirst({
           where: {
             date: dateOnly,
             startTime: window.startTime,
             endTime: window.endTime,
           },
         })) ?? undefined;
+
+      if (!targetSlot) {
+        throw new AvailabilityError('Unable to locate availability slot');
       }
     }
+
+    if (targetSlot.isBlackout) {
+      throw new AvailabilityError(
+        targetSlot.blackoutReason || 'Selected time slot is blacked out'
+      );
+    }
+
+    if (!targetSlot.isActive) {
+      throw new AvailabilityError('Selected time slot is currently closed');
+    }
+
+    targetSlotId = targetSlot.id;
   }
 
-  if (!targetSlot) {
-    throw new AvailabilityError('Unable to locate availability slot');
-  }
-
-  if (targetSlot.isBlackout) {
-    throw new AvailabilityError(
-      targetSlot.blackoutReason || 'Selected time slot is blacked out'
-    );
-  }
-
-  if (!targetSlot.isActive) {
-    throw new AvailabilityError('Selected time slot is currently closed');
-  }
-
-  // Atomic capacity increment at PostgreSQL row level
+  // Atomic capacity increment & blackout guard at PostgreSQL row level
   const updatedRows = await tx.$queryRaw<AvailabilitySlot[]>`
-    UPDATE "AvailabilitySlot"
-    SET "currentBookings" = "currentBookings" + 1, "updatedAt" = NOW()
-    WHERE "id" = ${targetSlot.id}
-      AND "isActive" = true
-      AND "isBlackout" = false
-      AND "currentBookings" < "maxBookings"
-    RETURNING *;
+    UPDATE "AvailabilitySlot" AS s
+    SET "currentBookings" = s."currentBookings" + 1,
+        "updatedAt" = NOW()
+    WHERE s."id" = ${targetSlotId}
+      AND s."date" = ${dateOnly}::date
+      AND s."isActive" = true
+      AND s."isBlackout" = false
+      AND s."currentBookings" < s."maxBookings"
+      AND ${preferredTime} >= s."startTime"
+      AND (
+        ${preferredTime} < s."endTime"
+        OR (s."endTime" = '23:59' AND ${preferredTime} = '23:59')
+      )
+      AND NOT EXISTS (
+        SELECT 1
+        FROM "AvailabilitySlot" AS b
+        WHERE b."date" = s."date"
+          AND b."isBlackout" = true
+          AND (
+            (b."startTime" = '00:00' AND b."endTime" = '23:59')
+            OR (
+              ${preferredTime} >= b."startTime"
+              AND (
+                ${preferredTime} < b."endTime"
+                OR (b."endTime" = '23:59' AND ${preferredTime} = '23:59')
+              )
+            )
+          )
+      )
+    RETURNING s.*;
   `;
 
   if (updatedRows.length === 0) {
-    throw new AvailabilityError(
-      'Selected time slot is fully booked. Please choose another time.'
+    return diagnoseSlotReservationFailureTx(
+      tx,
+      dateStr,
+      dateOnly,
+      preferredTime,
+      targetSlotId
     );
   }
 
