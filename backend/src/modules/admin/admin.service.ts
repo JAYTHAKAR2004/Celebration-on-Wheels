@@ -217,15 +217,32 @@ export async function updateBookingStatus(
   input: AdminUpdateBookingStatusInput,
   audit: AuditMeta
 ) {
-  const existing = await prisma.booking.findUnique({ where: { id: bookingId } });
-  if (!existing) throw new NotFoundError('Booking');
-
-  if (existing.bookingStatus === 'CANCELLED' && input.bookingStatus !== 'CANCELLED') {
-    throw new BookingError('Cannot transition a cancelled booking');
-  }
-
   const now = new Date();
-  const updated = await prisma.$transaction(async (tx) => {
+  const { existing, updated } = await prisma.$transaction(async (tx) => {
+    const lockedRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        customerId: string;
+        bookingStatus: string;
+        assignedTeamId: string | null;
+        availabilitySlotId: string | null;
+      }>
+    >`
+      SELECT "id", "customerId", "bookingStatus", "assignedTeamId", "availabilitySlotId"
+      FROM "Booking"
+      WHERE "id" = ${bookingId}
+      FOR UPDATE;
+    `;
+    const existingRow = lockedRows[0];
+    if (!existingRow) throw new NotFoundError('Booking');
+
+    if (
+      existingRow.bookingStatus === 'CANCELLED' &&
+      input.bookingStatus !== 'CANCELLED'
+    ) {
+      throw new BookingError('Cannot transition a cancelled booking');
+    }
+
     const next = await tx.booking.update({
       where: { id: bookingId },
       data: {
@@ -245,8 +262,11 @@ export async function updateBookingStatus(
       },
     });
 
-    if (input.bookingStatus === 'CANCELLED' && existing.bookingStatus !== 'CANCELLED') {
-      await releaseAvailabilitySlotTx(tx, existing.availabilitySlotId);
+    if (
+      input.bookingStatus === 'CANCELLED' &&
+      existingRow.bookingStatus !== 'CANCELLED'
+    ) {
+      await releaseAvailabilitySlotTx(tx, existingRow.availabilitySlotId);
     }
 
     await writeAuditLog(
@@ -255,18 +275,21 @@ export async function updateBookingStatus(
       `BOOKING_STATUS_${input.bookingStatus}`,
       'Booking',
       bookingId,
-      { bookingStatus: existing.bookingStatus, assignedTeamId: existing.assignedTeamId },
+      {
+        bookingStatus: existingRow.bookingStatus,
+        assignedTeamId: existingRow.assignedTeamId,
+      },
       { bookingStatus: next.bookingStatus, assignedTeamId: next.assignedTeamId }
     );
 
-    return next;
+    return { existing: existingRow, updated: next };
   });
 
   emitBookingStatusUpdate(bookingId, updated.bookingStatus, {
     bookingNumber: updated.bookingNumber,
   });
 
-  if (input.bookingStatus === 'CONFIRMED') {
+  if (input.bookingStatus === 'CONFIRMED' && existing.bookingStatus !== 'CONFIRMED') {
     await createNotification({
       userId: existing.customerId,
       title: `Booking Confirmed (${updated.bookingNumber})`,
@@ -276,7 +299,10 @@ export async function updateBookingStatus(
       relatedBookingId: updated.id,
       dedupeKey: `CUSTOMER:BOOKING_CONFIRMED:${updated.id}`,
     });
-  } else if (input.bookingStatus === 'CANCELLED') {
+  } else if (
+    input.bookingStatus === 'CANCELLED' &&
+    existing.bookingStatus !== 'CANCELLED'
+  ) {
     await createNotification({
       userId: existing.customerId,
       title: `Booking Cancelled (${updated.bookingNumber})`,

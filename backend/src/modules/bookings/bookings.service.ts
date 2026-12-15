@@ -31,6 +31,7 @@ import type {
   RescheduleBookingInput,
 } from '../../validators/booking.validator';
 import {
+  isTimeWithinSlotWindow,
   releaseAvailabilitySlotTx,
   reserveAvailabilitySlotTx,
 } from '../availability/availability.service';
@@ -78,12 +79,7 @@ async function resolveSlotAndPreferredTime(
   }
 
   const effectiveTime = preferredTime ?? slot.startTime;
-  const inSlotWindow =
-    effectiveTime >= slot.startTime &&
-    (effectiveTime < slot.endTime ||
-      (slot.endTime === '23:59' && effectiveTime === '23:59'));
-
-  if (!inSlotWindow) {
+  if (!isTimeWithinSlotWindow(effectiveTime, slot.startTime, slot.endTime)) {
     throw new ValidationError(
       `Preferred time ${effectiveTime} is outside selected slot window (${slot.startTime}-${slot.endTime})`
     );
@@ -437,26 +433,50 @@ export async function getCustomerBookingById(
   return booking;
 }
 
+async function lockCustomerBookingForUpdateTx(
+  tx: Prisma.TransactionClient,
+  bookingId: string,
+  customerId: string
+): Promise<{
+  id: string;
+  customerId: string;
+  bookingStatus: string;
+  availabilitySlotId: string | null;
+} | null> {
+  const rows = await tx.$queryRaw<
+    Array<{
+      id: string;
+      customerId: string;
+      bookingStatus: string;
+      availabilitySlotId: string | null;
+    }>
+  >`
+    SELECT "id", "customerId", "bookingStatus", "availabilitySlotId"
+    FROM "Booking"
+    WHERE "id" = ${bookingId} AND "customerId" = ${customerId}
+    FOR UPDATE;
+  `;
+  return rows[0] ?? null;
+}
+
 export async function cancelCustomerBooking(
   customerId: string,
   bookingId: string,
   input: CancelBookingInput
 ) {
-  const existing = await prisma.booking.findFirst({
-    where: { id: bookingId, customerId },
-  });
-
-  if (!existing) {
-    throw new NotFoundError('Booking');
-  }
-
-  if (!['PENDING', 'CONFIRMED'].includes(existing.bookingStatus)) {
-    throw new BookingError(
-      `Bookings in ${existing.bookingStatus} status cannot be cancelled by customer`
-    );
-  }
-
   const updated = await prisma.$transaction(async (tx) => {
+    const locked = await lockCustomerBookingForUpdateTx(tx, bookingId, customerId);
+
+    if (!locked) {
+      throw new NotFoundError('Booking');
+    }
+
+    if (!['PENDING', 'CONFIRMED'].includes(locked.bookingStatus)) {
+      throw new BookingError(
+        `Bookings in ${locked.bookingStatus} status cannot be cancelled by customer`
+      );
+    }
+
     const cancelled = await tx.booking.update({
       where: { id: bookingId },
       data: {
@@ -466,7 +486,7 @@ export async function cancelCustomerBooking(
       },
     });
 
-    await releaseAvailabilitySlotTx(tx, existing.availabilitySlotId);
+    await releaseAvailabilitySlotTx(tx, locked.availabilitySlotId);
     return cancelled;
   });
 
@@ -504,23 +524,21 @@ export async function requestBookingReschedule(
 
   assertFutureSlot(input.newBookingDate, resolvedSlot.preferredTime);
 
-  const existing = await prisma.booking.findFirst({
-    where: { id: bookingId, customerId },
-  });
-
-  if (!existing) {
-    throw new NotFoundError('Booking');
-  }
-
-  if (!['PENDING', 'CONFIRMED'].includes(existing.bookingStatus)) {
-    throw new BookingError(
-      `Cannot reschedule a booking in ${existing.bookingStatus} status`
-    );
-  }
-
   const updated = await prisma.$transaction(async (tx) => {
+    const locked = await lockCustomerBookingForUpdateTx(tx, bookingId, customerId);
+
+    if (!locked) {
+      throw new NotFoundError('Booking');
+    }
+
+    if (!['PENDING', 'CONFIRMED'].includes(locked.bookingStatus)) {
+      throw new BookingError(
+        `Cannot reschedule a booking in ${locked.bookingStatus} status`
+      );
+    }
+
     // Release old slot and reserve new slot atomically so double-booking is prevented
-    await releaseAvailabilitySlotTx(tx, existing.availabilitySlotId);
+    await releaseAvailabilitySlotTx(tx, locked.availabilitySlotId);
     const newSlot = await reserveAvailabilitySlotTx(
       tx,
       input.newBookingDate,
