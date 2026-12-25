@@ -48,6 +48,18 @@ enum BookingActorType {
   SYSTEM
 }
 
+enum RefundMode {
+  MANUAL_LEDGER
+  RAZORPAY_GATEWAY
+}
+
+enum RefundStatus {
+  INITIATED
+  PENDING
+  PROCESSED
+  FAILED
+}
+
 enum NotificationType {
   // Customer notifications
   BOOKING_SUBMITTED
@@ -298,11 +310,37 @@ model Payment {
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
 
+  refunds             PaymentRefund[]
+
   @@index([bookingId])
   @@index([status])
   @@index([gatewayOrderId])
   @@index([gatewayPaymentId])
   @@index([transactionId])
+  @@index([createdAt])
+}
+
+model PaymentRefund {
+  id              String       @id @default(cuid())
+  paymentId       String
+  payment         Payment      @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  bookingId       String
+  amount          Int          // Refund amount in INR (whole rupees)
+  mode            RefundMode
+  status          RefundStatus @default(INITIATED)
+  idempotencyKey  String?      @unique
+  gatewayRefundId String?      @unique
+  reason          String
+  initiatedBy     String?      // Admin user ID who initiated the refund
+  failureReason   String?
+  gatewayPayload  Json?        // Sanitized gateway response metadata
+  processedAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@index([paymentId])
+  @@index([bookingId])
+  @@index([status])
   @@index([createdAt])
 }
 
