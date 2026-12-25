@@ -17,6 +17,11 @@ import {
   notifyAllAdmins,
   safeNotify,
 } from '../notifications/notification.service';
+import {
+  processRefundWebhookTx,
+  type RefundWebhookEntityInput,
+  type RefundWebhookNotifyPayload,
+} from './razorpay-refund.service';
 
 const PROTECTED_PAYMENT_STATUSES: ReadonlySet<PaymentStatus> = new Set([
   'ADVANCE_PAID',
@@ -613,12 +618,7 @@ export interface RazorpayWebhookPayload {
       };
     };
     refund?: {
-      entity?: {
-        id?: string;
-        payment_id?: string;
-        amount?: number;
-        status?: string;
-      };
+      entity?: RefundWebhookEntityInput;
     };
   };
 }
@@ -695,17 +695,24 @@ export async function handleRazorpayWebhook(params: {
           amount: number;
           gatewayPaymentId: string | null;
         },
+        refundNotify: null as RefundWebhookNotifyPayload | null,
       };
     }
 
-    // Refund events are validated & persisted safely; reconciliation belongs to Phase 5.3
+    // Refund webhooks (refund.created, refund.processed, refund.failed)
     if (params.payload.event.startsWith('refund.')) {
+      const refundOutcome = await processRefundWebhookTx(tx, {
+        event: params.payload.event,
+        eventId: dedupeEventId,
+        refundEntity,
+        now,
+      });
       return {
         duplicate: false,
-        processed: false,
-        ignored: true,
+        processed: refundOutcome.processed,
         eventId: dedupeEventId,
         notify: null,
+        refundNotify: refundOutcome.notify,
       };
     }
 
@@ -715,6 +722,7 @@ export async function handleRazorpayWebhook(params: {
         processed: true,
         eventId: dedupeEventId,
         notify: null,
+        refundNotify: null,
       };
     }
 
@@ -729,6 +737,7 @@ export async function handleRazorpayWebhook(params: {
         processed: true,
         eventId: dedupeEventId,
         notify: null,
+        refundNotify: null,
       };
     }
 
@@ -1008,6 +1017,49 @@ export async function handleRazorpayWebhook(params: {
             type: 'ADVANCE_REPORTED',
             relatedBookingId: info.bookingId,
             dedupeKeyPrefix: `ADMIN:PAYMENT_FAILED:${info.paymentId}:${dedupeEventId}`,
+          })
+      );
+    }
+  }
+
+  if (txOutcome.refundNotify) {
+    const info = txOutcome.refundNotify;
+    if (info.kind === 'REFUND_PROCESSED') {
+      await safeNotify(
+        { event: 'WEBHOOK_REFUND_PROCESSED', bookingId: info.bookingId },
+        () =>
+          createNotification({
+            userId: info.customerId,
+            title: `Refund Processed (${info.bookingNumber})`,
+            message: `Your Razorpay refund of ₹${info.amount} for booking ${info.bookingNumber} has been processed.`,
+            type: 'PAYMENT_REFUNDED',
+            audience: 'CUSTOMER',
+            relatedBookingId: info.bookingId,
+            dedupeKey: `CUSTOMER:PAYMENT_REFUNDED:${info.paymentId}:${info.paymentRefundId}`,
+          })
+      );
+
+      await safeNotify(
+        { event: 'WEBHOOK_REFUND_PROCESSED_ADMIN', bookingId: info.bookingId },
+        () =>
+          notifyAllAdmins({
+            title: `Gateway Refund Processed (${info.bookingNumber})`,
+            message: `Razorpay confirmed refund ₹${info.amount} (${info.gatewayRefundId}) for booking ${info.bookingNumber}.`,
+            type: 'PAYMENT_REFUNDED',
+            relatedBookingId: info.bookingId,
+            dedupeKeyPrefix: `ADMIN:PAYMENT_REFUNDED:${info.paymentId}:${info.paymentRefundId}`,
+          })
+      );
+    } else if (info.kind === 'REFUND_FAILED') {
+      await safeNotify(
+        { event: 'WEBHOOK_REFUND_FAILED_ADMIN', bookingId: info.bookingId },
+        () =>
+          notifyAllAdmins({
+            title: `Gateway Refund Failed (${info.bookingNumber})`,
+            message: `Razorpay refund of ₹${info.amount} (${info.gatewayRefundId}) failed for booking ${info.bookingNumber}. ${info.failureReason ?? ''}`.trim(),
+            type: 'ADVANCE_REPORTED',
+            relatedBookingId: info.bookingId,
+            dedupeKeyPrefix: `ADMIN:REFUND_FAILED:${info.paymentId}:${info.paymentRefundId}`,
           })
       );
     }

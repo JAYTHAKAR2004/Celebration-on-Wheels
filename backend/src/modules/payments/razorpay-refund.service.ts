@@ -1288,3 +1288,365 @@ export async function reconcilePaymentRefunds(
 
   return txOutcome.report;
 }
+
+export interface RefundWebhookEntityInput {
+  id?: string;
+  payment_id?: string;
+  amount?: number;
+  currency?: string;
+  status?: string;
+  receipt?: string | null;
+  notes?: Record<string, unknown>;
+  speed_processed?: string | null;
+  speed_requested?: string | null;
+  batch_id?: string | null;
+  created_at?: number;
+  acquirer_data?: Record<string, unknown>;
+  error_description?: string | null;
+}
+
+export interface RefundWebhookNotifyPayload {
+  kind: 'REFUND_PROCESSED' | 'REFUND_FAILED';
+  bookingId: string;
+  bookingNumber: string;
+  customerId: string;
+  paymentId: string;
+  paymentRefundId: string;
+  gatewayRefundId: string;
+  amount: number;
+  failureReason?: string | null;
+}
+
+export interface ProcessRefundWebhookTxResult {
+  processed: boolean;
+  notify: RefundWebhookNotifyPayload | null;
+}
+
+/**
+ * Processes Razorpay refund.created / refund.processed / refund.failed webhooks
+ * atomically inside handleRazorpayWebhook's transaction.
+ * - Preserves Booking -> Payment FOR UPDATE lock order.
+ * - Reuses applyRefundStatusTransitionTx for financial integrity & legacy compatibility.
+ * - Never auto-imports unknown remote refunds or overwrites conflicting terminal states.
+ */
+export async function processRefundWebhookTx(
+  tx: Prisma.TransactionClient,
+  params: {
+    event: string;
+    eventId: string;
+    refundEntity?: RefundWebhookEntityInput;
+    now?: Date;
+  }
+): Promise<ProcessRefundWebhookTxResult> {
+  const now = params.now ?? new Date();
+  const entity = params.refundEntity;
+
+  // Validate required webhook refund fields before touching financial state
+  if (
+    !entity?.id ||
+    !entity.payment_id ||
+    typeof entity.amount !== 'number' ||
+    !Number.isInteger(entity.amount) ||
+    entity.amount <= 0
+  ) {
+    await tx.auditLog.create({
+      data: {
+        adminUserId: null,
+        action: 'WEBHOOK_REFUND_INVALID_PAYLOAD',
+        entityType: 'Payment',
+        entityId: entity?.payment_id ?? 'unknown',
+        newData: {
+          event: params.event,
+          eventId: params.eventId,
+          gatewayRefundId: entity?.id ?? null,
+          amount: entity?.amount ?? null,
+          currency: entity?.currency ?? null,
+        },
+      },
+    });
+    return { processed: false, notify: null };
+  }
+
+  const normalizedCurrency = (entity.currency ?? '').toUpperCase();
+  if (normalizedCurrency !== 'INR') {
+    await tx.auditLog.create({
+      data: {
+        adminUserId: null,
+        action: 'WEBHOOK_REFUND_CURRENCY_MISMATCH',
+        entityType: 'Payment',
+        entityId: entity.payment_id,
+        newData: {
+          event: params.event,
+          eventId: params.eventId,
+          gatewayRefundId: entity.id,
+          currency: entity.currency ?? null,
+          expectedCurrency: 'INR',
+        },
+      },
+    });
+    return { processed: false, notify: null };
+  }
+
+  const paymentRef = await tx.payment.findFirst({
+    where: { gatewayPaymentId: entity.payment_id },
+    select: { id: true, bookingId: true },
+  });
+
+  if (!paymentRef) {
+    await tx.auditLog.create({
+      data: {
+        adminUserId: null,
+        action: 'WEBHOOK_REFUND_UNKNOWN_PAYMENT',
+        entityType: 'Payment',
+        entityId: entity.payment_id,
+        newData: {
+          event: params.event,
+          eventId: params.eventId,
+          gatewayRefundId: entity.id,
+          amountPaise: entity.amount,
+        },
+      },
+    });
+    return { processed: false, notify: null };
+  }
+
+  // Strict parent-before-child lock order: Booking -> Payment
+  const { lockedBooking, lockedPayment } = await lockBookingAndPaymentTx(
+    tx,
+    paymentRef.id
+  );
+
+  const localRefunds = await tx.paymentRefund.findMany({
+    where: { paymentId: lockedPayment.id },
+    orderBy: { createdAt: 'asc' },
+  });
+
+  const noteRefundId =
+    entity.notes && typeof entity.notes.paymentRefundId === 'string'
+      ? entity.notes.paymentRefundId
+      : null;
+
+  // Match by gatewayRefundId first, then by receipt/notes correlation for timed-out INITIATED rows
+  const localRefund =
+    localRefunds.find((r) => r.gatewayRefundId === entity.id) ??
+    localRefunds.find(
+      (r) =>
+        r.mode === 'RAZORPAY_GATEWAY' &&
+        !r.gatewayRefundId &&
+        (r.id === entity.receipt || r.id === noteRefundId)
+    );
+
+  if (!localRefund) {
+    // Do NOT auto-import unknown remote refunds; audit and acknowledge safely
+    await tx.auditLog.create({
+      data: {
+        adminUserId: null,
+        action: 'WEBHOOK_REFUND_UNKNOWN',
+        entityType: 'Payment',
+        entityId: lockedPayment.id,
+        newData: {
+          event: params.event,
+          eventId: params.eventId,
+          gatewayPaymentId: entity.payment_id,
+          gatewayRefundId: entity.id,
+          amountPaise: entity.amount,
+          receipt: entity.receipt ?? null,
+        },
+      },
+    });
+    return { processed: false, notify: null };
+  }
+
+  const expectedPaise = localRefund.amount * 100;
+  if (entity.amount !== expectedPaise) {
+    await tx.auditLog.create({
+      data: {
+        adminUserId: null,
+        action: 'WEBHOOK_REFUND_AMOUNT_MISMATCH',
+        entityType: 'Payment',
+        entityId: lockedPayment.id,
+        oldData: {
+          paymentRefundId: localRefund.id,
+          localAmountPaise: expectedPaise,
+          localStatus: localRefund.status,
+        },
+        newData: {
+          event: params.event,
+          eventId: params.eventId,
+          gatewayRefundId: entity.id,
+          remoteAmountPaise: entity.amount,
+        },
+      },
+    });
+    return { processed: false, notify: null };
+  }
+
+  const targetStatus: RefundStatus =
+    params.event === 'refund.processed'
+      ? 'PROCESSED'
+      : params.event === 'refund.failed'
+      ? 'FAILED'
+      : 'PENDING';
+
+  // Terminal state protection: PROCESSED must never be downgraded
+  if (localRefund.status === 'PROCESSED') {
+    if (targetStatus === 'FAILED') {
+      await tx.auditLog.create({
+        data: {
+          adminUserId: null,
+          action: 'WEBHOOK_REFUND_CONFLICTING_TERMINAL_STATE',
+          entityType: 'Payment',
+          entityId: lockedPayment.id,
+          oldData: {
+            paymentRefundId: localRefund.id,
+            localStatus: localRefund.status,
+            localAmountPaise: expectedPaise,
+          },
+          newData: {
+            event: params.event,
+            eventId: params.eventId,
+            gatewayRefundId: entity.id,
+            remoteStatus: entity.status ?? 'failed',
+            remoteAmountPaise: entity.amount,
+          },
+        },
+      });
+    }
+    return { processed: true, notify: null };
+  }
+
+  // Terminal state protection: FAILED must not be silently overwritten by late refund.processed
+  if (localRefund.status === 'FAILED') {
+    if (targetStatus === 'PROCESSED') {
+      await tx.auditLog.create({
+        data: {
+          adminUserId: null,
+          action: 'WEBHOOK_REFUND_CONFLICTING_TERMINAL_STATE',
+          entityType: 'Payment',
+          entityId: lockedPayment.id,
+          oldData: {
+            paymentRefundId: localRefund.id,
+            localStatus: localRefund.status,
+            localAmountPaise: expectedPaise,
+          },
+          newData: {
+            event: params.event,
+            eventId: params.eventId,
+            gatewayRefundId: entity.id,
+            remoteStatus: entity.status ?? 'processed',
+            remoteAmountPaise: entity.amount,
+          },
+        },
+      });
+    }
+    return { processed: true, notify: null };
+  }
+
+  // refund.created on an already PENDING refund that already has gatewayRefundId is a no-op
+  if (
+    targetStatus === 'PENDING' &&
+    localRefund.status === 'PENDING' &&
+    localRefund.gatewayRefundId === entity.id
+  ) {
+    return { processed: true, notify: null };
+  }
+
+  const sanitizedPayload = sanitizeRazorpayRefundPayload({
+    id: entity.id,
+    payment_id: entity.payment_id,
+    amount: entity.amount,
+    currency: normalizedCurrency,
+    status: entity.status ?? targetStatus.toLowerCase(),
+    receipt: entity.receipt ?? null,
+    speed_processed: entity.speed_processed ?? undefined,
+    speed_requested: entity.speed_requested ?? undefined,
+    batch_id: entity.batch_id ?? null,
+    created_at: entity.created_at,
+    acquirer_data: entity.acquirer_data,
+    error_description: entity.error_description ?? undefined,
+  });
+
+  const failureReason =
+    targetStatus === 'FAILED'
+      ? (entity.error_description?.trim() || 'Refund failed at Razorpay')
+      : null;
+
+  const applied = await applyRefundStatusTransitionTx(tx, {
+    lockedBooking,
+    lockedPayment,
+    refundRow: localRefund,
+    nextStatus: targetStatus,
+    gatewayRefundId: entity.id,
+    gatewayPayload: sanitizedPayload,
+    failureReason,
+    now,
+  });
+
+  const auditAction =
+    params.event === 'refund.processed'
+      ? 'WEBHOOK_REFUND_PROCESSED'
+      : params.event === 'refund.failed'
+      ? 'WEBHOOK_REFUND_FAILED'
+      : 'WEBHOOK_REFUND_CREATED';
+
+  await tx.auditLog.create({
+    data: {
+      adminUserId: null,
+      action: auditAction,
+      entityType: 'Payment',
+      entityId: lockedPayment.id,
+      oldData: {
+        paymentRefundId: localRefund.id,
+        previousStatus: localRefund.status,
+        paymentRefundAmount: lockedPayment.refundAmount,
+        bookingPaymentStatus: lockedBooking.paymentStatus,
+      },
+      newData: {
+        event: params.event,
+        eventId: params.eventId,
+        paymentRefundId: localRefund.id,
+        gatewayRefundId: entity.id,
+        newStatus: applied.refund.status,
+        paymentRefundAmount: applied.payment.refundAmount,
+        paymentStatus: applied.payment.status,
+        bookingPaymentStatus: applied.bookingPaymentStatus,
+        ...(failureReason ? { failureReason } : {}),
+      },
+    },
+  });
+
+  if (applied.transitioned && applied.refund.status === 'PROCESSED') {
+    return {
+      processed: true,
+      notify: {
+        kind: 'REFUND_PROCESSED',
+        bookingId: lockedBooking.id,
+        bookingNumber: lockedBooking.bookingNumber,
+        customerId: lockedBooking.customerId,
+        paymentId: lockedPayment.id,
+        paymentRefundId: localRefund.id,
+        gatewayRefundId: entity.id,
+        amount: localRefund.amount,
+      },
+    };
+  }
+
+  if (applied.transitioned && applied.refund.status === 'FAILED') {
+    return {
+      processed: true,
+      notify: {
+        kind: 'REFUND_FAILED',
+        bookingId: lockedBooking.id,
+        bookingNumber: lockedBooking.bookingNumber,
+        customerId: lockedBooking.customerId,
+        paymentId: lockedPayment.id,
+        paymentRefundId: localRefund.id,
+        gatewayRefundId: entity.id,
+        amount: localRefund.amount,
+        failureReason,
+      },
+    };
+  }
+
+  return { processed: true, notify: null };
+}
