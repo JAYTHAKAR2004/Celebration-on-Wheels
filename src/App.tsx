@@ -15,6 +15,7 @@ import { PackagesSection } from './components/PackagesSection';
 import { TrustAndTestimonials } from './components/TrustAndTestimonials';
 import { CarStudio } from './components/studio/CarStudio';
 import { CAR_COLORS, TRAVEL_RULES } from './config/pricing';
+import { usePackageCatalog } from './hooks/usePackageCatalog';
 import {
   SOCKET_BASE_URL,
   getAccessToken,
@@ -22,7 +23,7 @@ import {
   tryRefreshSession,
   type ApiUser,
 } from './lib/api';
-import { getTodayDateString } from './lib/booking';
+import { getIstDateString } from './lib/booking-flow';
 import {
   addNotification,
   deleteNotification,
@@ -86,6 +87,12 @@ export function App() {
   const [accountModalOpen, setAccountModalOpen] = useState(false);
   const [authUser, setAuthUser] = useState<ApiUser | null>(null);
   const [showIntro, setShowIntro] = useState<boolean>(() => !prefersReducedMotion());
+  const {
+    catalog,
+    loading: catalogLoading,
+    error: catalogError,
+    retry: retryCatalog,
+  } = usePackageCatalog();
 
   const [notifications, setNotifications] = useState<AppNotification[]>(() =>
     loadNotifications()
@@ -97,7 +104,7 @@ export function App() {
   const [customer, setCustomer] = useState<CustomerDetails>({
     fullName: '',
     whatsappNumber: '',
-    bookingDate: getTodayDateString(),
+    bookingDate: getIstDateString(),
     preferredTime: '18:00',
     address: '',
     distanceKm: TRAVEL_RULES.defaultDistanceKm,
@@ -410,6 +417,10 @@ export function App() {
             carType={carType}
             onCarTypeChange={setCarType}
             onSelectPackage={handleSelectPackage}
+            catalog={catalog}
+            catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onRetryCatalog={retryCatalog}
           />
 
           <HowItWorksSection />
@@ -433,6 +444,11 @@ export function App() {
             onBookingDispatched={handleBookingDispatched}
             authUser={authUser}
             onRequestLogin={() => setAccountModalOpen(true)}
+            onOpenAccount={() => setAccountModalOpen(true)}
+            catalog={catalog}
+            catalogLoading={catalogLoading}
+            catalogError={catalogError}
+            onRetryCatalog={retryCatalog}
           />
 
           <FaqSection />

@@ -76,6 +76,12 @@ const refundWebhookEntitySchema = z.object({
   status: z.string().min(1),
   receipt: z.string().nullable().optional(),
   notes: z.record(z.unknown()).optional(),
+  speed_processed: z.string().nullable().optional(),
+  speed_requested: z.string().nullable().optional(),
+  batch_id: z.string().nullable().optional(),
+  created_at: z.number().optional(),
+  acquirer_data: z.record(z.unknown()).optional(),
+  error_description: z.string().nullable().optional(),
 });
 
 const paymentEventWebhookBodySchema = z.object({
