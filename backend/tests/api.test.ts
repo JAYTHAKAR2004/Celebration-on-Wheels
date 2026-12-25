@@ -33,6 +33,7 @@ const db = {
   ] as any[],
   slots: [] as any[],
   bookings: [] as any[],
+  bookingStatusHistories: [] as any[],
   bookingIdempotencies: [] as any[],
   payments: [] as any[],
   notifications: [] as any[],
@@ -65,6 +66,31 @@ const mockPrisma: any = {
         return [{ id }];
       }
       return [];
+    }
+    if (sql.includes('INSERT INTO "PaymentWebhookEvent"')) {
+      const [id, eventId, eventType, payloadJson] = values;
+      const exists = db.webhookEvents.some((e) => e.eventId === eventId);
+      if (!exists) {
+        db.webhookEvents.push({
+          id,
+          eventId,
+          eventType,
+          payload: typeof payloadJson === 'string' ? JSON.parse(payloadJson) : payloadJson,
+          processedAt: new Date(),
+        });
+        return [{ id }];
+      }
+      return [];
+    }
+    if (sql.includes('FROM "Payment"') && sql.includes('FOR UPDATE')) {
+      if (sql.includes('"bookingId" =')) {
+        const [paymentId, bookingId] = values;
+        const p = db.payments.find((x) => x.id === paymentId && x.bookingId === bookingId);
+        return p ? [p] : [];
+      }
+      const [paymentId] = values;
+      const p = db.payments.find((x) => x.id === paymentId);
+      return p ? [p] : [];
     }
     if (sql.includes('FROM "Booking"') && sql.includes('FOR UPDATE')) {
       if (sql.includes('"customerId" =')) {
@@ -407,7 +433,24 @@ const mockPrisma: any = {
       return b;
     }),
   },
+  bookingStatusHistory: {
+    create: jest.fn(async ({ data }: any) => {
+      const h = { id: nextCuid('chst'), createdAt: new Date(), ...data };
+      db.bookingStatusHistories.push(h);
+      return h;
+    }),
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      db.bookingStatusHistories.filter(
+        (h) => !where?.bookingId || h.bookingId === where.bookingId
+      )
+    ),
+  },
   payment: {
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      db.payments.filter(
+        (p) => !where?.bookingId || p.bookingId === where.bookingId
+      )
+    ),
     findFirst: jest.fn(async ({ where }: any) =>
       db.payments.find(
         (p) =>

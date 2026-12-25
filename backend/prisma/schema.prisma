@@ -42,11 +42,32 @@ enum PaymentMethod {
   WALLET
 }
 
+enum BookingActorType {
+  CUSTOMER
+  ADMIN
+  SYSTEM
+}
+
+enum RefundMode {
+  MANUAL_LEDGER
+  RAZORPAY_GATEWAY
+}
+
+enum RefundStatus {
+  INITIATED
+  PENDING
+  PROCESSED
+  FAILED
+}
+
 enum NotificationType {
   // Customer notifications
   BOOKING_SUBMITTED
   BOOKING_CONFIRMED
+  BOOKING_ASSIGNED
+  BOOKING_COMPLETED
   PAYMENT_VERIFIED
+  PAYMENT_REFUNDED
   BOOKING_REMINDER
   BOOKING_RESCHEDULED
   BOOKING_CANCELLED
@@ -56,6 +77,7 @@ enum NotificationType {
   ADVANCE_REPORTED
   PAYMENT_VERIFIED_ADMIN
   BOOKING_CONFIRMED_ADMIN
+  BOOKING_RESCHEDULED_ADMIN
   BOOKING_CANCELLED_ADMIN
   NEW_FEEDBACK
 }
@@ -221,6 +243,10 @@ model Booking {
   completedAt     DateTime?
   cancelledAt     DateTime?
   cancellationReason String?
+  refundEligibilityPercent Int?
+  eligibleRefundAmount     Int?
+  originalBookingDate      DateTime?
+  originalBookingTime      String?
   rescheduleRequestedDate DateTime?
   rescheduleRequestedTime String?
   rescheduleReason        String?
@@ -233,6 +259,7 @@ model Booking {
   payments           Payment[]
   notifications      Notification[]
   reviews            Review[]
+  statusHistory      BookingStatusHistory[]
   availabilitySlot   AvailabilitySlot?   @relation(fields: [availabilitySlotId], references: [id], onDelete: SetNull)
   availabilitySlotId String?
   idempotencyRecord  BookingIdempotency?
@@ -283,11 +310,37 @@ model Payment {
   createdAt           DateTime     @default(now())
   updatedAt           DateTime     @updatedAt
 
+  refunds             PaymentRefund[]
+
   @@index([bookingId])
   @@index([status])
   @@index([gatewayOrderId])
   @@index([gatewayPaymentId])
   @@index([transactionId])
+  @@index([createdAt])
+}
+
+model PaymentRefund {
+  id              String       @id @default(cuid())
+  paymentId       String
+  payment         Payment      @relation(fields: [paymentId], references: [id], onDelete: Cascade)
+  bookingId       String
+  amount          Int          // Refund amount in INR (whole rupees)
+  mode            RefundMode
+  status          RefundStatus @default(INITIATED)
+  idempotencyKey  String?      @unique
+  gatewayRefundId String?      @unique
+  reason          String
+  initiatedBy     String?      // Admin user ID who initiated the refund
+  failureReason   String?
+  gatewayPayload  Json?        // Sanitized gateway response metadata
+  processedAt     DateTime?
+  createdAt       DateTime     @default(now())
+  updatedAt       DateTime     @updatedAt
+
+  @@index([paymentId])
+  @@index([bookingId])
+  @@index([status])
   @@index([createdAt])
 }
 
@@ -414,4 +467,22 @@ model BookingIdempotency {
 
   @@unique([userId, key])
   @@index([expiresAt])
+}
+
+model BookingStatusHistory {
+  id             String           @id @default(cuid())
+  bookingId      String
+  booking        Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  previousStatus BookingStatus?
+  newStatus      BookingStatus
+  actorType      BookingActorType
+  actorId        String?
+  reason         String?
+  metadata       Json?
+  createdAt      DateTime         @default(now())
+
+  @@index([bookingId])
+  @@index([bookingId, createdAt])
+  @@index([actorType, actorId])
+  @@index([createdAt])
 }

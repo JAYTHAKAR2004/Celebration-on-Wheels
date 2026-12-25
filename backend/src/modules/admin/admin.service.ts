@@ -1,10 +1,18 @@
-import type { Prisma } from '@prisma/client';
+import type { BookingStatus, PaymentStatus, Prisma } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { emitBookingStatusUpdate } from '../../config/socket';
+import {
+  assertValidBookingTransition,
+  calculateRefundEligibility,
+  computeBookingPaymentStatusFromPayments,
+  recordBookingStatusHistoryTx,
+  type RefundEligibilityResult,
+} from '../../services/booking-lifecycle.service';
 import {
   BookingError,
   NotFoundError,
   PaymentError,
+  ValidationError,
 } from '../../utils/errors';
 import {
   CAR_TYPE_TO_PRISMA,
@@ -34,7 +42,10 @@ import {
   releaseAvailabilitySlotTx,
   toDateOnlyUtc,
 } from '../availability/availability.service';
-import { createNotification } from '../notifications/notification.service';
+import {
+  createNotification,
+  safeNotify,
+} from '../notifications/notification.service';
 
 interface AuditMeta {
   adminUserId: string;
@@ -218,103 +229,244 @@ export async function updateBookingStatus(
   audit: AuditMeta
 ) {
   const now = new Date();
-  const { existing, updated } = await prisma.$transaction(async (tx) => {
-    const lockedRows = await tx.$queryRaw<
-      Array<{
-        id: string;
-        customerId: string;
-        bookingStatus: string;
-        assignedTeamId: string | null;
-        availabilitySlotId: string | null;
-      }>
-    >`
-      SELECT "id", "customerId", "bookingStatus", "assignedTeamId", "availabilitySlotId"
-      FROM "Booking"
-      WHERE "id" = ${bookingId}
-      FOR UPDATE;
-    `;
-    const existingRow = lockedRows[0];
-    if (!existingRow) throw new NotFoundError('Booking');
+  const { existing, updated, isStatusChange, refundEligibility } =
+    await prisma.$transaction(async (tx) => {
+      const lockedRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          customerId: string;
+          bookingDate: Date;
+          bookingTime: string;
+          originalBookingDate: Date | null;
+          originalBookingTime: string | null;
+          bookingStatus: BookingStatus;
+          assignedTeamId: string | null;
+          availabilitySlotId: string | null;
+        }>
+      >`
+        SELECT
+          "id",
+          "customerId",
+          "bookingDate",
+          "bookingTime",
+          "originalBookingDate",
+          "originalBookingTime",
+          "bookingStatus",
+          "assignedTeamId",
+          "availabilitySlotId"
+        FROM "Booking"
+        WHERE "id" = ${bookingId}
+        FOR UPDATE;
+      `;
+      const existingRow = lockedRows[0];
+      if (!existingRow) throw new NotFoundError('Booking');
 
-    if (
-      existingRow.bookingStatus === 'CANCELLED' &&
-      input.bookingStatus !== 'CANCELLED'
-    ) {
-      throw new BookingError('Cannot transition a cancelled booking');
-    }
+      const trimmedTeamId = input.assignedTeamId?.trim();
+      const hasAssignmentMetadataChange =
+        trimmedTeamId !== undefined &&
+        trimmedTeamId !== (existingRow.assignedTeamId ?? '');
 
-    const next = await tx.booking.update({
-      where: { id: bookingId },
-      data: {
-        bookingStatus: input.bookingStatus,
-        ...(input.assignedTeamId !== undefined
-          ? { assignedTeamId: input.assignedTeamId, assignedAt: now }
-          : {}),
-        ...(input.bookingStatus === 'IN_PROGRESS' ? { startedAt: now } : {}),
-        ...(input.bookingStatus === 'COMPLETED' ? { completedAt: now } : {}),
-        ...(input.bookingStatus === 'CANCELLED'
-          ? {
-              cancelledAt: now,
-              cancellationReason:
-                input.cancellationReason ?? 'Cancelled by administrator',
-            }
-          : {}),
-      },
+      const transition = assertValidBookingTransition(
+        existingRow.bookingStatus,
+        input.bookingStatus,
+        { hasAssignmentMetadataChange }
+      );
+
+      if (
+        input.bookingStatus === 'ASSIGNED' &&
+        !trimmedTeamId &&
+        !existingRow.assignedTeamId
+      ) {
+        throw new ValidationError(
+          'assignedTeamId is required when setting bookingStatus to ASSIGNED'
+        );
+      }
+
+      let eligibility: RefundEligibilityResult | null = null;
+      const cancellationReason =
+        input.bookingStatus === 'CANCELLED'
+          ? (input.cancellationReason?.trim() || 'Cancelled by administrator')
+          : undefined;
+
+      if (input.bookingStatus === 'CANCELLED' && transition.isStatusChange) {
+        const payments = await tx.payment.findMany({
+          where: { bookingId },
+          select: {
+            amount: true,
+            status: true,
+            refundAmount: true,
+            verifiedAt: true,
+          },
+        });
+
+        eligibility = calculateRefundEligibility({
+          bookingDate: existingRow.bookingDate,
+          bookingTime: existingRow.bookingTime,
+          originalBookingDate: existingRow.originalBookingDate,
+          originalBookingTime: existingRow.originalBookingTime,
+          cancelledAt: now,
+          payments,
+        });
+      }
+
+      const next = await tx.booking.update({
+        where: { id: bookingId },
+        data: {
+          bookingStatus: input.bookingStatus,
+          ...(trimmedTeamId !== undefined
+            ? { assignedTeamId: trimmedTeamId, assignedAt: now }
+            : {}),
+          ...(input.bookingStatus === 'IN_PROGRESS' && transition.isStatusChange
+            ? { startedAt: now }
+            : {}),
+          ...(input.bookingStatus === 'COMPLETED' && transition.isStatusChange
+            ? { completedAt: now }
+            : {}),
+          ...(input.bookingStatus === 'CANCELLED' && transition.isStatusChange
+            ? {
+                cancelledAt: now,
+                cancellationReason,
+                refundEligibilityPercent: eligibility?.refundEligibilityPercent ?? 0,
+                eligibleRefundAmount: eligibility?.eligibleRefundAmount ?? 0,
+              }
+            : {}),
+        },
+      });
+
+      if (input.bookingStatus === 'CANCELLED' && transition.isStatusChange) {
+        await releaseAvailabilitySlotTx(tx, existingRow.availabilitySlotId);
+      }
+
+      await recordBookingStatusHistoryTx(tx, {
+        bookingId,
+        previousStatus: existingRow.bookingStatus,
+        newStatus: next.bookingStatus,
+        actorType: 'ADMIN',
+        actorId: audit.adminUserId,
+        reason:
+          cancellationReason ??
+          (transition.isStatusChange
+            ? `Status changed to ${next.bookingStatus} by administrator`
+            : 'Assigned team updated by administrator'),
+        metadata: {
+          isStatusChange: transition.isStatusChange,
+          previousAssignedTeamId: existingRow.assignedTeamId,
+          newAssignedTeamId: next.assignedTeamId,
+          ...(eligibility
+            ? {
+                refundEligibilityPercent: eligibility.refundEligibilityPercent,
+                eligibleRefundAmount: eligibility.eligibleRefundAmount,
+                verifiedPaidAmount: eligibility.verifiedPaidAmount,
+                previouslyRecordedRefunds: eligibility.previouslyRecordedRefunds,
+                hoursBeforeBooking: eligibility.hoursBeforeBooking,
+                isRefundProcessed: false,
+              }
+            : {}),
+        },
+      });
+
+      await writeAuditLog(
+        tx,
+        audit,
+        transition.isStatusChange
+          ? `BOOKING_STATUS_${input.bookingStatus}`
+          : 'BOOKING_TEAM_REASSIGNED',
+        'Booking',
+        bookingId,
+        {
+          bookingStatus: existingRow.bookingStatus,
+          assignedTeamId: existingRow.assignedTeamId,
+        },
+        {
+          bookingStatus: next.bookingStatus,
+          assignedTeamId: next.assignedTeamId,
+          ...(eligibility
+            ? {
+                refundEligibilityPercent: eligibility.refundEligibilityPercent,
+                eligibleRefundAmount: eligibility.eligibleRefundAmount,
+              }
+            : {}),
+        }
+      );
+
+      return {
+        existing: existingRow,
+        updated: next,
+        isStatusChange: transition.isStatusChange,
+        refundEligibility: eligibility,
+      };
     });
 
-    if (
-      input.bookingStatus === 'CANCELLED' &&
-      existingRow.bookingStatus !== 'CANCELLED'
-    ) {
-      await releaseAvailabilitySlotTx(tx, existingRow.availabilitySlotId);
+  await safeNotify(
+    { event: 'SOCKET_BOOKING_STATUS_UPDATE', bookingId },
+    async () => {
+      emitBookingStatusUpdate(bookingId, updated.bookingStatus, {
+        bookingNumber: updated.bookingNumber,
+      });
     }
+  );
 
-    await writeAuditLog(
-      tx,
-      audit,
-      `BOOKING_STATUS_${input.bookingStatus}`,
-      'Booking',
-      bookingId,
-      {
-        bookingStatus: existingRow.bookingStatus,
-        assignedTeamId: existingRow.assignedTeamId,
-      },
-      { bookingStatus: next.bookingStatus, assignedTeamId: next.assignedTeamId }
+  if (isStatusChange && input.bookingStatus === 'CONFIRMED') {
+    await safeNotify(
+      { event: 'BOOKING_CONFIRMED', bookingId: updated.id },
+      () =>
+        createNotification({
+          userId: existing.customerId,
+          title: `Booking Confirmed (${updated.bookingNumber})`,
+          message: `Great news! Your booking ${updated.bookingNumber} has been confirmed by our team.`,
+          type: 'BOOKING_CONFIRMED',
+          audience: 'CUSTOMER',
+          relatedBookingId: updated.id,
+          dedupeKey: `CUSTOMER:BOOKING_CONFIRMED:${updated.id}`,
+        })
     );
-
-    return { existing: existingRow, updated: next };
-  });
-
-  emitBookingStatusUpdate(bookingId, updated.bookingStatus, {
-    bookingNumber: updated.bookingNumber,
-  });
-
-  if (input.bookingStatus === 'CONFIRMED' && existing.bookingStatus !== 'CONFIRMED') {
-    await createNotification({
-      userId: existing.customerId,
-      title: `Booking Confirmed (${updated.bookingNumber})`,
-      message: `Great news! Your booking ${updated.bookingNumber} has been confirmed by our team.`,
-      type: 'BOOKING_CONFIRMED',
-      audience: 'CUSTOMER',
-      relatedBookingId: updated.id,
-      dedupeKey: `CUSTOMER:BOOKING_CONFIRMED:${updated.id}`,
-    });
-  } else if (
-    input.bookingStatus === 'CANCELLED' &&
-    existing.bookingStatus !== 'CANCELLED'
-  ) {
-    await createNotification({
-      userId: existing.customerId,
-      title: `Booking Cancelled (${updated.bookingNumber})`,
-      message: `Your booking ${updated.bookingNumber} was cancelled by staff. ${updated.cancellationReason ?? ''}`,
-      type: 'BOOKING_CANCELLED',
-      audience: 'CUSTOMER',
-      relatedBookingId: updated.id,
-      dedupeKey: `CUSTOMER:BOOKING_CANCELLED:${updated.id}`,
-    });
+  } else if (isStatusChange && input.bookingStatus === 'ASSIGNED') {
+    await safeNotify(
+      { event: 'BOOKING_ASSIGNED', bookingId: updated.id },
+      () =>
+        createNotification({
+          userId: existing.customerId,
+          title: `Team Assigned (${updated.bookingNumber})`,
+          message: `A decoration team has been assigned to your booking ${updated.bookingNumber}.`,
+          type: 'BOOKING_ASSIGNED',
+          audience: 'CUSTOMER',
+          relatedBookingId: updated.id,
+          dedupeKey: `CUSTOMER:BOOKING_ASSIGNED:${updated.id}`,
+        })
+    );
+  } else if (isStatusChange && input.bookingStatus === 'COMPLETED') {
+    await safeNotify(
+      { event: 'BOOKING_COMPLETED', bookingId: updated.id },
+      () =>
+        createNotification({
+          userId: existing.customerId,
+          title: `Booking Completed (${updated.bookingNumber})`,
+          message: `Your celebration booking ${updated.bookingNumber} has been completed. We would love your feedback!`,
+          type: 'BOOKING_COMPLETED',
+          audience: 'CUSTOMER',
+          relatedBookingId: updated.id,
+          dedupeKey: `CUSTOMER:BOOKING_COMPLETED:${updated.id}`,
+        })
+    );
+  } else if (isStatusChange && input.bookingStatus === 'CANCELLED') {
+    await safeNotify(
+      { event: 'BOOKING_CANCELLED', bookingId: updated.id },
+      () =>
+        createNotification({
+          userId: existing.customerId,
+          title: `Booking Cancelled (${updated.bookingNumber})`,
+          message: `Your booking ${updated.bookingNumber} was cancelled by staff. ${updated.cancellationReason ?? ''} Refund eligibility: ${refundEligibility?.refundEligibilityPercent ?? 0}% (₹${refundEligibility?.eligibleRefundAmount ?? 0} eligible against verified payments; refunds are processed manually).`,
+          type: 'BOOKING_CANCELLED',
+          audience: 'CUSTOMER',
+          relatedBookingId: updated.id,
+          dedupeKey: `CUSTOMER:BOOKING_CANCELLED:${updated.id}`,
+        })
+    );
   }
 
-  return updated;
+  return refundEligibility
+    ? { ...updated, refundEligibility }
+    : updated;
 }
 
 export async function verifyManualPayment(
@@ -322,62 +474,141 @@ export async function verifyManualPayment(
   input: AdminVerifyPaymentInput,
   audit: AuditMeta
 ) {
-  const payment = await prisma.payment.findUnique({
-    where: { id: paymentId },
-    include: { booking: true },
-  });
-  if (!payment) throw new NotFoundError('Payment');
+  const now = new Date();
+  const { payment: updatedPayment, booking } = await prisma.$transaction(
+    async (tx) => {
+      // Resolve immutable bookingId first so we always lock parent Booking BEFORE child Payment
+      const paymentRef = await tx.payment.findUnique({
+        where: { id: paymentId },
+        select: { bookingId: true },
+      });
+      if (!paymentRef) throw new NotFoundError('Payment');
 
-  const nextPaymentStatus = input.verified
-    ? payment.amount >= payment.booking.totalAmount
-      ? 'PAID'
-      : 'ADVANCE_PAID'
-    : 'FAILED';
+      const bookingRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          customerId: string;
+          bookingNumber: string;
+          totalAmount: number;
+          paymentStatus: PaymentStatus;
+        }>
+      >`
+        SELECT "id", "customerId", "bookingNumber", "totalAmount", "paymentStatus"
+        FROM "Booking"
+        WHERE "id" = ${paymentRef.bookingId}
+        FOR UPDATE;
+      `;
+      const lockedBooking = bookingRows[0];
+      if (!lockedBooking) throw new NotFoundError('Booking');
 
-  const updated = await prisma.$transaction(async (tx) => {
-    const p = await tx.payment.update({
-      where: { id: paymentId },
-      data: {
-        status: nextPaymentStatus,
-        verifiedAt: input.verified ? new Date() : null,
-        verifiedBy: audit.adminUserId,
-        failureReason: input.verified ? null : input.notes ?? 'Rejected by staff',
-      },
-    });
+      const paymentRows = await tx.$queryRaw<
+        Array<{
+          id: string;
+          bookingId: string;
+          amount: number;
+          status: PaymentStatus;
+          refundAmount: number;
+        }>
+      >`
+        SELECT "id", "bookingId", "amount", "status", "refundAmount"
+        FROM "Payment"
+        WHERE "id" = ${paymentId}
+        FOR UPDATE;
+      `;
+      const lockedPayment = paymentRows[0];
+      if (!lockedPayment) throw new NotFoundError('Payment');
 
-    await tx.booking.update({
-      where: { id: payment.bookingId },
-      data: {
-        paymentStatus: nextPaymentStatus,
-      },
-    });
+      if (lockedPayment.status === 'REFUNDED') {
+        throw new PaymentError('Cannot modify a refunded payment');
+      }
+      if (
+        input.verified &&
+        ['ADVANCE_PAID', 'PARTIALLY_PAID', 'PAID'].includes(lockedPayment.status)
+      ) {
+        throw new PaymentError('Payment has already been verified');
+      }
+      if (!input.verified && lockedPayment.refundAmount > 0) {
+        throw new PaymentError(
+          'Cannot reject a payment that already has recorded refunds'
+        );
+      }
 
-    await writeAuditLog(
-      tx,
-      audit,
-      input.verified ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
-      'Payment',
-      paymentId,
-      { status: payment.status },
-      { status: p.status, notes: input.notes }
-    );
+      const nextPaymentStatus: PaymentStatus = input.verified
+        ? lockedPayment.amount >= lockedBooking.totalAmount
+          ? 'PAID'
+          : 'ADVANCE_PAID'
+        : 'FAILED';
 
-    return p;
-  });
+      const p = await tx.payment.update({
+        where: { id: paymentId },
+        data: {
+          status: nextPaymentStatus,
+          verifiedAt: input.verified ? now : null,
+          verifiedBy: audit.adminUserId,
+          failureReason: input.verified
+            ? null
+            : input.notes ?? 'Rejected by staff',
+        },
+      });
+
+      const allPayments = await tx.payment.findMany({
+        where: { bookingId: lockedBooking.id },
+        select: {
+          amount: true,
+          status: true,
+          refundAmount: true,
+          verifiedAt: true,
+        },
+      });
+
+      const nextBookingPaymentStatus = computeBookingPaymentStatusFromPayments(
+        lockedBooking.totalAmount,
+        allPayments
+      );
+
+      await tx.booking.update({
+        where: { id: lockedBooking.id },
+        data: { paymentStatus: nextBookingPaymentStatus },
+      });
+
+      await writeAuditLog(
+        tx,
+        audit,
+        input.verified ? 'PAYMENT_VERIFIED' : 'PAYMENT_REJECTED',
+        'Payment',
+        paymentId,
+        {
+          status: lockedPayment.status,
+          bookingPaymentStatus: lockedBooking.paymentStatus,
+        },
+        {
+          status: p.status,
+          bookingPaymentStatus: nextBookingPaymentStatus,
+          notes: input.notes,
+        }
+      );
+
+      return { payment: p, booking: lockedBooking };
+    }
+  );
 
   if (input.verified) {
-    await createNotification({
-      userId: payment.booking.customerId,
-      title: `Payment Verified (${payment.booking.bookingNumber})`,
-      message: `Our team verified your ₹${payment.amount} payment for booking ${payment.booking.bookingNumber}.`,
-      type: 'PAYMENT_VERIFIED',
-      audience: 'CUSTOMER',
-      relatedBookingId: payment.bookingId,
-      dedupeKey: `CUSTOMER:PAYMENT_VERIFIED:${payment.id}`,
-    });
+    await safeNotify(
+      { event: 'PAYMENT_VERIFIED', bookingId: booking.id },
+      () =>
+        createNotification({
+          userId: booking.customerId,
+          title: `Payment Verified (${booking.bookingNumber})`,
+          message: `Our team verified your ₹${updatedPayment.amount} payment for booking ${booking.bookingNumber}.`,
+          type: 'PAYMENT_VERIFIED',
+          audience: 'CUSTOMER',
+          relatedBookingId: booking.id,
+          dedupeKey: `CUSTOMER:PAYMENT_VERIFIED:${updatedPayment.id}`,
+        })
+    );
   }
 
-  return updated;
+  return updatedPayment;
 }
 
 export async function recordRefund(
@@ -385,30 +616,109 @@ export async function recordRefund(
   input: AdminRecordRefundInput,
   audit: AuditMeta
 ) {
-  const payment = await prisma.payment.findUnique({
-    where: { id: paymentId },
-    include: { booking: true },
-  });
-  if (!payment) throw new NotFoundError('Payment');
+  const now = new Date();
+  const {
+    payment: updatedPayment,
+    booking,
+    remainingRefundableAmount,
+    bookingPaymentStatus,
+  } = await prisma.$transaction(async (tx) => {
+    // Resolve immutable bookingId first so we always lock parent Booking BEFORE child Payment
+    const paymentRef = await tx.payment.findUnique({
+      where: { id: paymentId },
+      select: { bookingId: true },
+    });
+    if (!paymentRef) throw new NotFoundError('Payment');
 
-  if (input.amount > payment.amount) {
-    throw new PaymentError('Refund amount cannot exceed original payment amount');
-  }
+    const bookingRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        customerId: string;
+        bookingNumber: string;
+        totalAmount: number;
+        paymentStatus: PaymentStatus;
+      }>
+    >`
+      SELECT "id", "customerId", "bookingNumber", "totalAmount", "paymentStatus"
+      FROM "Booking"
+      WHERE "id" = ${paymentRef.bookingId}
+      FOR UPDATE;
+    `;
+    const lockedBooking = bookingRows[0];
+    if (!lockedBooking) throw new NotFoundError('Booking');
 
-  return prisma.$transaction(async (tx) => {
+    const paymentRows = await tx.$queryRaw<
+      Array<{
+        id: string;
+        bookingId: string;
+        amount: number;
+        status: PaymentStatus;
+        refundAmount: number;
+      }>
+    >`
+      SELECT "id", "bookingId", "amount", "status", "refundAmount"
+      FROM "Payment"
+      WHERE "id" = ${paymentId}
+      FOR UPDATE;
+    `;
+    const lockedPayment = paymentRows[0];
+    if (!lockedPayment) throw new NotFoundError('Payment');
+
+    if (
+      !['ADVANCE_PAID', 'PARTIALLY_PAID', 'PAID'].includes(lockedPayment.status)
+    ) {
+      throw new PaymentError(
+        `Cannot record refund for payment in ${lockedPayment.status} status`
+      );
+    }
+
+    const previouslyRefunded = Math.max(0, lockedPayment.refundAmount ?? 0);
+    const remainingBefore = lockedPayment.amount - previouslyRefunded;
+
+    if (remainingBefore <= 0) {
+      throw new PaymentError('Payment has already been fully refunded');
+    }
+
+    if (input.amount > remainingBefore) {
+      throw new PaymentError(
+        `Refund amount (₹${input.amount}) exceeds remaining refundable amount (₹${remainingBefore})`
+      );
+    }
+
+    const cumulativeRefundAmount = previouslyRefunded + input.amount;
+    const isFullyRefunded = cumulativeRefundAmount >= lockedPayment.amount;
+    const nextPaymentStatus: PaymentStatus = isFullyRefunded
+      ? 'REFUNDED'
+      : lockedPayment.status;
+
     const updated = await tx.payment.update({
       where: { id: paymentId },
       data: {
-        status: 'REFUNDED',
-        refundAmount: input.amount,
+        status: nextPaymentStatus,
+        refundAmount: cumulativeRefundAmount,
         refundReason: input.reason.trim(),
-        refundedAt: new Date(),
+        refundedAt: now,
       },
     });
 
+    const allPayments = await tx.payment.findMany({
+      where: { bookingId: lockedBooking.id },
+      select: {
+        amount: true,
+        status: true,
+        refundAmount: true,
+        verifiedAt: true,
+      },
+    });
+
+    const nextBookingPaymentStatus = computeBookingPaymentStatusFromPayments(
+      lockedBooking.totalAmount,
+      allPayments
+    );
+
     await tx.booking.update({
-      where: { id: payment.bookingId },
-      data: { paymentStatus: 'REFUNDED' },
+      where: { id: lockedBooking.id },
+      data: { paymentStatus: nextBookingPaymentStatus },
     });
 
     await writeAuditLog(
@@ -417,12 +727,50 @@ export async function recordRefund(
       'PAYMENT_REFUNDED',
       'Payment',
       paymentId,
-      { status: payment.status, refundAmount: payment.refundAmount },
-      { status: 'REFUNDED', refundAmount: input.amount, reason: input.reason }
+      {
+        status: lockedPayment.status,
+        refundAmount: lockedPayment.refundAmount,
+        bookingPaymentStatus: lockedBooking.paymentStatus,
+      },
+      {
+        status: nextPaymentStatus,
+        incrementAmount: input.amount,
+        refundAmount: cumulativeRefundAmount,
+        bookingPaymentStatus: nextBookingPaymentStatus,
+        reason: input.reason.trim(),
+        isManualLedgerRefund: true,
+      }
     );
 
-    return updated;
+    return {
+      payment: updated,
+      booking: lockedBooking,
+      remainingRefundableAmount: lockedPayment.amount - cumulativeRefundAmount,
+      bookingPaymentStatus: nextBookingPaymentStatus,
+    };
   });
+
+  await safeNotify(
+    { event: 'PAYMENT_REFUNDED', bookingId: booking.id },
+    () =>
+      createNotification({
+        userId: booking.customerId,
+        title: `Refund Recorded (${booking.bookingNumber})`,
+        message: `Our team recorded a manual refund of ₹${input.amount} (total refunded on this payment: ₹${updatedPayment.refundAmount}) for booking ${booking.bookingNumber}.`,
+        type: 'PAYMENT_REFUNDED',
+        audience: 'CUSTOMER',
+        relatedBookingId: booking.id,
+        dedupeKey: `CUSTOMER:PAYMENT_REFUNDED:${updatedPayment.id}:${updatedPayment.refundAmount}`,
+      })
+  );
+
+  return {
+    ...updatedPayment,
+    recordedRefundIncrement: input.amount,
+    remainingRefundableAmount,
+    bookingPaymentStatus,
+    isManualLedgerRefund: true,
+  };
 }
 
 export async function listCustomers(query: GetUsersQuery) {
