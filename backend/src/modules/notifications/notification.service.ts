@@ -1,7 +1,52 @@
-import type { NotificationAudience, NotificationType } from '@prisma/client';
+import { Prisma, type NotificationAudience, type NotificationType } from '@prisma/client';
 import { prisma } from '../../config/database';
 import { emitAdminNotification, emitNotificationCreated, emitNotificationDeleted, emitNotificationRead } from '../../config/socket';
 import { NotFoundError } from '../../utils/errors';
+
+function isDedupeUniqueConstraintError(err: unknown): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') {
+    return false;
+  }
+  const target = err.meta?.target;
+  if (typeof target === 'string') {
+    return target.includes('dedupeKey');
+  }
+  if (Array.isArray(target)) {
+    return target.includes('dedupeKey');
+  }
+  return false;
+}
+
+/**
+ * Safely executes a post-commit notification task so transient notification/socket failures
+ * never turn an already-committed booking transaction into an HTTP 500 error.
+ * Logs structured context without secrets or unnecessary personal data.
+ */
+export async function safeNotify(
+  context: { event: string; bookingId?: string },
+  fn: () => Promise<unknown>
+): Promise<void> {
+  try {
+    await fn();
+  } catch (err) {
+    const errorCode =
+      err instanceof Prisma.PrismaClientKnownRequestError ? err.code : undefined;
+    const errorName = err instanceof Error ? err.name : 'UnknownError';
+    const errorMessage = err instanceof Error ? err.message : String(err);
+    console.error(
+      JSON.stringify({
+        level: 'error',
+        component: 'notification.service',
+        message: 'Post-commit notification failed',
+        event: context.event,
+        bookingId: context.bookingId ?? null,
+        errorName,
+        errorCode: errorCode ?? null,
+        errorMessage,
+      })
+    );
+  }
+}
 
 export async function createNotification(input: {
   userId: string;
@@ -21,17 +66,30 @@ export async function createNotification(input: {
     }
   }
 
-  const notification = await prisma.notification.create({
-    data: {
-      userId: input.userId,
-      title: input.title,
-      message: input.message,
-      type: input.type,
-      audience: input.audience,
-      relatedBookingId: input.relatedBookingId ?? null,
-      dedupeKey: input.dedupeKey ?? null,
-    },
-  });
+  let notification;
+  try {
+    notification = await prisma.notification.create({
+      data: {
+        userId: input.userId,
+        title: input.title,
+        message: input.message,
+        type: input.type,
+        audience: input.audience,
+        relatedBookingId: input.relatedBookingId ?? null,
+        dedupeKey: input.dedupeKey ?? null,
+      },
+    });
+  } catch (err) {
+    if (input.dedupeKey && isDedupeUniqueConstraintError(err)) {
+      const existing = await prisma.notification.findUnique({
+        where: { dedupeKey: input.dedupeKey },
+      });
+      if (existing) {
+        return existing;
+      }
+    }
+    throw err;
+  }
 
   if (input.audience === 'ADMIN') {
     emitAdminNotification(notification);

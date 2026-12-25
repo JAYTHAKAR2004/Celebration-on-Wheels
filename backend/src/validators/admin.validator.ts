@@ -40,11 +40,26 @@ export const adminUpdateBookingStatusSchema = z.object({
   params: z.object({
     id: z.string().cuid('Invalid booking ID'),
   }),
-  body: z.object({
-    bookingStatus: bookingStatusSchema,
-    assignedTeamId: z.string().optional(),
-    cancellationReason: z.string().max(500).optional(),
-  }),
+  body: z
+    .object({
+      bookingStatus: bookingStatusSchema,
+      assignedTeamId: z
+        .string()
+        .trim()
+        .min(1, 'Assigned team ID cannot be empty')
+        .max(64, 'Assigned team ID cannot exceed 64 characters')
+        .optional(),
+      cancellationReason: z.string().trim().max(500).optional(),
+    })
+    .superRefine((data, ctx) => {
+      if (data.bookingStatus === 'ASSIGNED' && !data.assignedTeamId) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['assignedTeamId'],
+          message: 'assignedTeamId is required when bookingStatus is ASSIGNED',
+        });
+      }
+    }),
 });
 
 export const adminVerifyPaymentSchema = z.object({

@@ -306,3 +306,188 @@ export async function releaseAvailabilitySlotTx(
     WHERE "id" = ${availabilitySlotId};
   `;
 }
+
+/**
+ * Ensures the target availability slot exists inside the transaction and returns its ID.
+ * Conflict-safe under concurrent slot creation (never triggers 25P02).
+ */
+async function ensureTargetSlotIdTx(
+  tx: Prisma.TransactionClient,
+  dateStr: string,
+  preferredTime: string,
+  slotId?: string
+): Promise<string> {
+  if (slotId) {
+    return slotId;
+  }
+
+  const dateOnly = toDateOnlyUtc(dateStr);
+  const existingSlots = await tx.availabilitySlot.findMany({
+    where: { date: dateOnly },
+    orderBy: { startTime: 'asc' },
+  });
+
+  const fullDayBlackout = existingSlots.find(
+    (s) => s.isBlackout && s.startTime === '00:00' && s.endTime === '23:59'
+  );
+  if (fullDayBlackout) {
+    throw new AvailabilityError(
+      fullDayBlackout.blackoutReason || 'Selected date is unavailable (blackout date)'
+    );
+  }
+
+  const windowBlackout = existingSlots.find(
+    (s) => s.isBlackout && isTimeWithinSlotWindow(preferredTime, s.startTime, s.endTime)
+  );
+  if (windowBlackout) {
+    throw new AvailabilityError(
+      windowBlackout.blackoutReason || 'Selected time slot is blacked out'
+    );
+  }
+
+  let targetSlot = existingSlots.find(
+    (s) => !s.isBlackout && isTimeWithinSlotWindow(preferredTime, s.startTime, s.endTime)
+  );
+
+  if (!targetSlot) {
+    const window = findSlotWindowForTime(preferredTime);
+    const candidateId = generateSlotCuid();
+
+    await tx.$executeRaw`
+      INSERT INTO "AvailabilitySlot" (
+        "id",
+        "date",
+        "startTime",
+        "endTime",
+        "maxBookings",
+        "currentBookings",
+        "isActive",
+        "isBlackout",
+        "createdAt",
+        "updatedAt"
+      )
+      VALUES (
+        ${candidateId},
+        ${dateOnly}::date,
+        ${window.startTime},
+        ${window.endTime},
+        ${window.maxBookings},
+        0,
+        true,
+        false,
+        NOW(),
+        NOW()
+      )
+      ON CONFLICT ("date", "startTime", "endTime") DO NOTHING;
+    `;
+
+    targetSlot =
+      (await tx.availabilitySlot.findFirst({
+        where: {
+          date: dateOnly,
+          startTime: window.startTime,
+          endTime: window.endTime,
+        },
+      })) ?? undefined;
+
+    if (!targetSlot) {
+      throw new AvailabilityError('Unable to locate availability slot');
+    }
+  }
+
+  return targetSlot.id;
+}
+
+/**
+ * Atomically swaps a booking from oldSlotId to a new slot inside a transaction.
+ * - Handles same-slot rescheduling without double-consuming or losing capacity.
+ * - Locks affected AvailabilitySlot rows in deterministic ascending ID order to
+ *   prevent PostgreSQL cross-slot swap deadlocks (40P01).
+ */
+export async function swapAvailabilitySlotTx(
+  tx: Prisma.TransactionClient,
+  oldSlotId: string | null,
+  newDateStr: string,
+  newPreferredTime: string,
+  requestedSlotId?: string
+): Promise<AvailabilitySlot> {
+  const targetSlotId = await ensureTargetSlotIdTx(
+    tx,
+    newDateStr,
+    newPreferredTime,
+    requestedSlotId
+  );
+
+  const dateOnly = toDateOnlyUtc(newDateStr);
+
+  // Same-slot reschedule: validate slot is still active, not blacked out, and matches window
+  if (oldSlotId && oldSlotId === targetSlotId) {
+    const lockedRows = await tx.$queryRaw<AvailabilitySlot[]>`
+      SELECT s.*
+      FROM "AvailabilitySlot" AS s
+      WHERE s."id" = ${targetSlotId}
+        AND s."date" = ${dateOnly}::date
+        AND s."isActive" = true
+        AND s."isBlackout" = false
+        AND ${newPreferredTime} >= s."startTime"
+        AND (
+          ${newPreferredTime} < s."endTime"
+          OR (s."endTime" = '23:59' AND ${newPreferredTime} = '23:59')
+        )
+        AND NOT EXISTS (
+          SELECT 1
+          FROM "AvailabilitySlot" AS b
+          WHERE b."date" = s."date"
+            AND b."isBlackout" = true
+            AND (
+              (b."startTime" = '00:00' AND b."endTime" = '23:59')
+              OR (
+                ${newPreferredTime} >= b."startTime"
+                AND (
+                  ${newPreferredTime} < b."endTime"
+                  OR (b."endTime" = '23:59' AND ${newPreferredTime} = '23:59')
+                )
+              )
+            )
+        )
+      FOR UPDATE;
+    `;
+
+    if (lockedRows.length === 0) {
+      return diagnoseSlotReservationFailureTx(
+        tx,
+        newDateStr,
+        dateOnly,
+        newPreferredTime,
+        targetSlotId
+      );
+    }
+
+    return lockedRows[0];
+  }
+
+  // Different-slot reschedule: acquire FOR UPDATE locks in deterministic ascending ID order
+  const slotIdsToLock = [oldSlotId, targetSlotId]
+    .filter((id): id is string => Boolean(id))
+    .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  if (slotIdsToLock.length > 0) {
+    await tx.$queryRaw`
+      SELECT "id"
+      FROM "AvailabilitySlot"
+      WHERE "id" = ANY(${slotIdsToLock}::text[])
+      ORDER BY "id" ASC
+      FOR UPDATE;
+    `;
+  }
+
+  const newSlot = await reserveAvailabilitySlotTx(
+    tx,
+    newDateStr,
+    newPreferredTime,
+    targetSlotId
+  );
+
+  await releaseAvailabilitySlotTx(tx, oldSlotId);
+  return newSlot;
+}

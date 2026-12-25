@@ -42,11 +42,20 @@ enum PaymentMethod {
   WALLET
 }
 
+enum BookingActorType {
+  CUSTOMER
+  ADMIN
+  SYSTEM
+}
+
 enum NotificationType {
   // Customer notifications
   BOOKING_SUBMITTED
   BOOKING_CONFIRMED
+  BOOKING_ASSIGNED
+  BOOKING_COMPLETED
   PAYMENT_VERIFIED
+  PAYMENT_REFUNDED
   BOOKING_REMINDER
   BOOKING_RESCHEDULED
   BOOKING_CANCELLED
@@ -56,6 +65,7 @@ enum NotificationType {
   ADVANCE_REPORTED
   PAYMENT_VERIFIED_ADMIN
   BOOKING_CONFIRMED_ADMIN
+  BOOKING_RESCHEDULED_ADMIN
   BOOKING_CANCELLED_ADMIN
   NEW_FEEDBACK
 }
@@ -221,6 +231,10 @@ model Booking {
   completedAt     DateTime?
   cancelledAt     DateTime?
   cancellationReason String?
+  refundEligibilityPercent Int?
+  eligibleRefundAmount     Int?
+  originalBookingDate      DateTime?
+  originalBookingTime      String?
   rescheduleRequestedDate DateTime?
   rescheduleRequestedTime String?
   rescheduleReason        String?
@@ -233,6 +247,7 @@ model Booking {
   payments           Payment[]
   notifications      Notification[]
   reviews            Review[]
+  statusHistory      BookingStatusHistory[]
   availabilitySlot   AvailabilitySlot?   @relation(fields: [availabilitySlotId], references: [id], onDelete: SetNull)
   availabilitySlotId String?
   idempotencyRecord  BookingIdempotency?
@@ -414,4 +429,22 @@ model BookingIdempotency {
 
   @@unique([userId, key])
   @@index([expiresAt])
+}
+
+model BookingStatusHistory {
+  id             String           @id @default(cuid())
+  bookingId      String
+  booking        Booking          @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  previousStatus BookingStatus?
+  newStatus      BookingStatus
+  actorType      BookingActorType
+  actorId        String?
+  reason         String?
+  metadata       Json?
+  createdAt      DateTime         @default(now())
+
+  @@index([bookingId])
+  @@index([bookingId, createdAt])
+  @@index([actorType, actorId])
+  @@index([createdAt])
 }

@@ -882,8 +882,12 @@ describe('Phase 2: Real PostgreSQL Atomic Slot Reservation & Concurrency Safety'
         .send({ bookingStatus: 'CANCELLED', cancellationReason: 'Admin concurrency check' }),
     ]);
 
-    expect(adminCancel1.status).toBe(200);
-    expect(adminCancel2.status).toBe(200);
+    // Duplicate concurrent admin CANCELLED updates: one succeeds (200), duplicate is rejected (400),
+    // and slot capacity is released strictly once.
+    const adminCancelStatuses = [adminCancel1.status, adminCancel2.status].sort(
+      (a, b) => a - b
+    );
+    expect(adminCancelStatuses).toEqual([200, 400]);
 
     const slotAfterAdminCancels = await prisma.availabilitySlot.findUnique({
       where: { id: sharedSlotId },

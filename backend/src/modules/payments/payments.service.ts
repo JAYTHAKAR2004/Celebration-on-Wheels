@@ -15,6 +15,7 @@ import type {
 import {
   createNotification,
   notifyAllAdmins,
+  safeNotify,
 } from '../notifications/notification.service';
 
 export function isRazorpayConfigured(): boolean {
@@ -203,23 +204,31 @@ export async function verifyCustomerPayment(
       return p;
     });
 
-    await createNotification({
-      userId,
-      title: `Payment Verified (${booking.bookingNumber})`,
-      message: `Your payment of ₹${payment.amount} for booking ${booking.bookingNumber} has been verified via payment gateway.`,
-      type: 'PAYMENT_VERIFIED',
-      audience: 'CUSTOMER',
-      relatedBookingId: booking.id,
-      dedupeKey: `CUSTOMER:PAYMENT_VERIFIED:${payment.id}`,
-    });
+    await safeNotify(
+      { event: 'PAYMENT_VERIFIED', bookingId: booking.id },
+      () =>
+        createNotification({
+          userId,
+          title: `Payment Verified (${booking.bookingNumber})`,
+          message: `Your payment of ₹${payment.amount} for booking ${booking.bookingNumber} has been verified via payment gateway.`,
+          type: 'PAYMENT_VERIFIED',
+          audience: 'CUSTOMER',
+          relatedBookingId: booking.id,
+          dedupeKey: `CUSTOMER:PAYMENT_VERIFIED:${payment.id}`,
+        })
+    );
 
-    await notifyAllAdmins({
-      title: `Gateway Payment Verified (${booking.bookingNumber})`,
-      message: `Razorpay payment ₹${payment.amount} (${input.razorpayPaymentId}) verified.`,
-      type: 'PAYMENT_VERIFIED_ADMIN',
-      relatedBookingId: booking.id,
-      dedupeKeyPrefix: `ADMIN:PAYMENT_VERIFIED:${payment.id}`,
-    });
+    await safeNotify(
+      { event: 'PAYMENT_VERIFIED_ADMIN', bookingId: booking.id },
+      () =>
+        notifyAllAdmins({
+          title: `Gateway Payment Verified (${booking.bookingNumber})`,
+          message: `Razorpay payment ₹${payment.amount} (${input.razorpayPaymentId}) verified.`,
+          type: 'PAYMENT_VERIFIED_ADMIN',
+          relatedBookingId: booking.id,
+          dedupeKeyPrefix: `ADMIN:PAYMENT_VERIFIED:${payment.id}`,
+        })
+    );
 
     return { payment: updated, verified: true, verificationMode: 'GATEWAY' as const };
   }
@@ -244,13 +253,17 @@ export async function verifyCustomerPayment(
       return p;
     });
 
-    await notifyAllAdmins({
-      title: `UPI UTR Reported (${booking.bookingNumber})`,
-      message: `Customer submitted UTR ${utr} for ₹${payment.amount}. Manual staff verification required.`,
-      type: 'ADVANCE_REPORTED',
-      relatedBookingId: booking.id,
-      dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${payment.id}:${utr}`,
-    });
+    await safeNotify(
+      { event: 'ADVANCE_REPORTED', bookingId: booking.id },
+      () =>
+        notifyAllAdmins({
+          title: `UPI UTR Reported (${booking.bookingNumber})`,
+          message: `Customer submitted UTR ${utr} for ₹${payment.amount}. Manual staff verification required.`,
+          type: 'ADVANCE_REPORTED',
+          relatedBookingId: booking.id,
+          dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${payment.id}:${utr}`,
+        })
+    );
 
     return {
       payment: updated,

@@ -1,5 +1,10 @@
 import crypto from 'crypto';
-import { Prisma, type PrismaClient } from '@prisma/client';
+import {
+  Prisma,
+  type BookingStatus,
+  type OccasionType as PrismaOccasionType,
+  type PrismaClient,
+} from '@prisma/client';
 import { prisma } from '../../config/database';
 import {
   calculatePricingFromRates,
@@ -8,6 +13,13 @@ import {
   type OccasionType,
   type PackageTier,
 } from '../../services/pricing.service';
+import {
+  assertCustomerCancellationAllowed,
+  assertCustomerRescheduleCutoff,
+  calculateRefundEligibility,
+  formatUtcDateOnly,
+  recordBookingStatusHistoryTx,
+} from '../../services/booking-lifecycle.service';
 import {
   AppError,
   BookingError,
@@ -36,10 +48,12 @@ import {
   isTimeWithinSlotWindow,
   releaseAvailabilitySlotTx,
   reserveAvailabilitySlotTx,
+  swapAvailabilitySlotTx,
 } from '../availability/availability.service';
 import {
   createNotification,
   notifyAllAdmins,
+  safeNotify,
 } from '../notifications/notification.service';
 
 type PrismaDbClient = PrismaClient | Prisma.TransactionClient;
@@ -419,6 +433,8 @@ export async function createBooking(
             packageId: quote.packageId,
             bookingDate: bookingDateUtc,
             bookingTime: quote.preferredTime,
+            originalBookingDate: bookingDateUtc,
+            originalBookingTime: quote.preferredTime,
             fullAddress: input.fullAddress.trim(),
             landmark: input.landmark?.trim() ?? null,
             distanceKm: input.distanceKm,
@@ -471,6 +487,21 @@ export async function createBooking(
           });
         }
 
+        await recordBookingStatusHistoryTx(tx, {
+          bookingId: created.id,
+          previousStatus: null,
+          newStatus: 'PENDING',
+          actorType: 'CUSTOMER',
+          actorId: customerId,
+          reason: 'Booking created',
+          metadata: {
+            bookingNumber: created.bookingNumber,
+            bookingDate: input.bookingDate,
+            bookingTime: quote.preferredTime,
+            totalAmount: created.totalAmount,
+          },
+        });
+
         return {
           booking: created,
           replayed: false,
@@ -497,33 +528,45 @@ export async function createBooking(
   const { booking, replayed, occasion, preferredTime } = txResult;
 
   if (!replayed) {
-    // Persistent + real-time notifications (non-blocking if socket not mounted in tests)
-    await createNotification({
-      userId: customerId,
-      title: `Booking Submitted (${booking.bookingNumber})`,
-      message: `Your ${occasion} booking for ${input.bookingDate} at ${preferredTime} has been submitted. Total: ₹${booking.totalAmount} (30% advance: ₹${booking.advanceAmount}).`,
-      type: 'BOOKING_SUBMITTED',
-      audience: 'CUSTOMER',
-      relatedBookingId: booking.id,
-      dedupeKey: `CUSTOMER:BOOKING_SUBMITTED:${booking.id}`,
-    });
+    // Persistent + real-time notifications isolated so notification failures never fail committed bookings
+    await safeNotify(
+      { event: 'BOOKING_SUBMITTED', bookingId: booking.id },
+      () =>
+        createNotification({
+          userId: customerId,
+          title: `Booking Submitted (${booking.bookingNumber})`,
+          message: `Your ${occasion} booking for ${input.bookingDate} at ${preferredTime} has been submitted. Total: ₹${booking.totalAmount} (30% advance: ₹${booking.advanceAmount}).`,
+          type: 'BOOKING_SUBMITTED',
+          audience: 'CUSTOMER',
+          relatedBookingId: booking.id,
+          dedupeKey: `CUSTOMER:BOOKING_SUBMITTED:${booking.id}`,
+        })
+    );
 
-    await notifyAllAdmins({
-      title: `New Booking: ${booking.bookingNumber}`,
-      message: `${customer.fullName} requested ${occasion} (${input.carType}) on ${input.bookingDate} at ${preferredTime}.`,
-      type: 'NEW_BOOKING',
-      relatedBookingId: booking.id,
-      dedupeKeyPrefix: `ADMIN:NEW_BOOKING:${booking.id}`,
-    });
+    await safeNotify(
+      { event: 'NEW_BOOKING', bookingId: booking.id },
+      () =>
+        notifyAllAdmins({
+          title: `New Booking: ${booking.bookingNumber}`,
+          message: `${customer.fullName} requested ${occasion} (${input.carType}) on ${input.bookingDate} at ${preferredTime}.`,
+          type: 'NEW_BOOKING',
+          relatedBookingId: booking.id,
+          dedupeKeyPrefix: `ADMIN:NEW_BOOKING:${booking.id}`,
+        })
+    );
 
     if (input.upiTransactionId) {
-      await notifyAllAdmins({
-        title: `Advance UTR Reported (${booking.bookingNumber})`,
-        message: `Customer reported UPI UTR ${input.upiTransactionId} for ₹${booking.advanceAmount}. Awaiting staff verification.`,
-        type: 'ADVANCE_REPORTED',
-        relatedBookingId: booking.id,
-        dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${booking.id}`,
-      });
+      await safeNotify(
+        { event: 'ADVANCE_REPORTED', bookingId: booking.id },
+        () =>
+          notifyAllAdmins({
+            title: `Advance UTR Reported (${booking.bookingNumber})`,
+            message: `Customer reported UPI UTR ${input.upiTransactionId} for ₹${booking.advanceAmount}. Awaiting staff verification.`,
+            type: 'ADVANCE_REPORTED',
+            relatedBookingId: booking.id,
+            dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${booking.id}`,
+          })
+      );
     }
   }
 
@@ -597,25 +640,46 @@ export async function getCustomerBookingById(
   return booking;
 }
 
+interface LockedCustomerBookingRow {
+  id: string;
+  customerId: string;
+  bookingNumber: string;
+  occasion: PrismaOccasionType;
+  bookingDate: Date;
+  bookingTime: string;
+  originalBookingDate: Date | null;
+  originalBookingTime: string | null;
+  distanceKm: number;
+  subtotal: number;
+  travelCharge: number;
+  totalAmount: number;
+  bookingStatus: BookingStatus;
+  availabilitySlotId: string | null;
+  customizationData: Prisma.JsonValue | null;
+}
+
 async function lockCustomerBookingForUpdateTx(
   tx: Prisma.TransactionClient,
   bookingId: string,
   customerId: string
-): Promise<{
-  id: string;
-  customerId: string;
-  bookingStatus: string;
-  availabilitySlotId: string | null;
-} | null> {
-  const rows = await tx.$queryRaw<
-    Array<{
-      id: string;
-      customerId: string;
-      bookingStatus: string;
-      availabilitySlotId: string | null;
-    }>
-  >`
-    SELECT "id", "customerId", "bookingStatus", "availabilitySlotId"
+): Promise<LockedCustomerBookingRow | null> {
+  const rows = await tx.$queryRaw<LockedCustomerBookingRow[]>`
+    SELECT
+      "id",
+      "customerId",
+      "bookingNumber",
+      "occasion",
+      "bookingDate",
+      "bookingTime",
+      "originalBookingDate",
+      "originalBookingTime",
+      "distanceKm",
+      "subtotal",
+      "travelCharge",
+      "totalAmount",
+      "bookingStatus",
+      "availabilitySlotId",
+      "customizationData"
     FROM "Booking"
     WHERE "id" = ${bookingId} AND "customerId" = ${customerId}
     FOR UPDATE;
@@ -628,7 +692,8 @@ export async function cancelCustomerBooking(
   bookingId: string,
   input: CancelBookingInput
 ) {
-  const updated = await prisma.$transaction(async (tx) => {
+  const now = new Date();
+  const { updated, refundEligibility } = await prisma.$transaction(async (tx) => {
     const locked = await lockCustomerBookingForUpdateTx(tx, bookingId, customerId);
 
     if (!locked) {
@@ -641,38 +706,91 @@ export async function cancelCustomerBooking(
       );
     }
 
+    assertCustomerCancellationAllowed(locked.bookingDate, locked.bookingTime, now);
+
+    const payments = await tx.payment.findMany({
+      where: { bookingId },
+      select: {
+        amount: true,
+        status: true,
+        refundAmount: true,
+        verifiedAt: true,
+      },
+    });
+
+    const eligibility = calculateRefundEligibility({
+      bookingDate: locked.bookingDate,
+      bookingTime: locked.bookingTime,
+      originalBookingDate: locked.originalBookingDate,
+      originalBookingTime: locked.originalBookingTime,
+      cancelledAt: now,
+      payments,
+    });
+
+    const reason = input.cancellationReason.trim();
     const cancelled = await tx.booking.update({
       where: { id: bookingId },
       data: {
         bookingStatus: 'CANCELLED',
-        cancelledAt: new Date(),
-        cancellationReason: input.cancellationReason.trim(),
+        cancelledAt: now,
+        cancellationReason: reason,
+        refundEligibilityPercent: eligibility.refundEligibilityPercent,
+        eligibleRefundAmount: eligibility.eligibleRefundAmount,
       },
     });
 
     await releaseAvailabilitySlotTx(tx, locked.availabilitySlotId);
-    return cancelled;
+
+    await recordBookingStatusHistoryTx(tx, {
+      bookingId,
+      previousStatus: locked.bookingStatus,
+      newStatus: 'CANCELLED',
+      actorType: 'CUSTOMER',
+      actorId: customerId,
+      reason,
+      metadata: {
+        refundEligibilityPercent: eligibility.refundEligibilityPercent,
+        eligibleRefundAmount: eligibility.eligibleRefundAmount,
+        verifiedPaidAmount: eligibility.verifiedPaidAmount,
+        previouslyRecordedRefunds: eligibility.previouslyRecordedRefunds,
+        hoursBeforeBooking: eligibility.hoursBeforeBooking,
+        isRefundProcessed: false,
+      },
+    });
+
+    return { updated: cancelled, refundEligibility: eligibility };
   });
 
-  await createNotification({
-    userId: customerId,
-    title: `Booking Cancelled (${updated.bookingNumber})`,
-    message: `Your booking ${updated.bookingNumber} has been cancelled.`,
-    type: 'BOOKING_CANCELLED',
-    audience: 'CUSTOMER',
-    relatedBookingId: updated.id,
-    dedupeKey: `CUSTOMER:BOOKING_CANCELLED:${updated.id}`,
-  });
+  await safeNotify(
+    { event: 'BOOKING_CANCELLED', bookingId: updated.id },
+    () =>
+      createNotification({
+        userId: customerId,
+        title: `Booking Cancelled (${updated.bookingNumber})`,
+        message: `Your booking ${updated.bookingNumber} has been cancelled. Refund eligibility: ${refundEligibility.refundEligibilityPercent}% (₹${refundEligibility.eligibleRefundAmount} eligible against verified payments; refunds are processed manually by staff).`,
+        type: 'BOOKING_CANCELLED',
+        audience: 'CUSTOMER',
+        relatedBookingId: updated.id,
+        dedupeKey: `CUSTOMER:BOOKING_CANCELLED:${updated.id}`,
+      })
+  );
 
-  await notifyAllAdmins({
-    title: `Booking Cancelled (${updated.bookingNumber})`,
-    message: `Customer cancelled booking ${updated.bookingNumber}. Reason: ${input.cancellationReason}`,
-    type: 'BOOKING_CANCELLED_ADMIN',
-    relatedBookingId: updated.id,
-    dedupeKeyPrefix: `ADMIN:BOOKING_CANCELLED:${updated.id}`,
-  });
+  await safeNotify(
+    { event: 'BOOKING_CANCELLED_ADMIN', bookingId: updated.id },
+    () =>
+      notifyAllAdmins({
+        title: `Booking Cancelled (${updated.bookingNumber})`,
+        message: `Customer cancelled booking ${updated.bookingNumber}. Reason: ${input.cancellationReason}. Eligible refund: ₹${refundEligibility.eligibleRefundAmount} (${refundEligibility.refundEligibilityPercent}%).`,
+        type: 'BOOKING_CANCELLED_ADMIN',
+        relatedBookingId: updated.id,
+        dedupeKeyPrefix: `ADMIN:BOOKING_CANCELLED:${updated.id}`,
+      })
+  );
 
-  return updated;
+  return {
+    ...updated,
+    refundEligibility,
+  };
 }
 
 export async function requestBookingReschedule(
@@ -680,16 +798,9 @@ export async function requestBookingReschedule(
   bookingId: string,
   input: RescheduleBookingInput
 ) {
-  const resolvedSlot = await resolveSlotAndPreferredTime(
-    prisma,
-    input.newBookingDate,
-    input.newPreferredTime,
-    input.slotId
-  );
+  const now = new Date();
 
-  assertFutureSlot(input.newBookingDate, resolvedSlot.preferredTime);
-
-  const updated = await prisma.$transaction(async (tx) => {
+  const { updated, preferredTime, historyId } = await prisma.$transaction(async (tx) => {
     const locked = await lockCustomerBookingForUpdateTx(tx, bookingId, customerId);
 
     if (!locked) {
@@ -702,46 +813,141 @@ export async function requestBookingReschedule(
       );
     }
 
-    // Release old slot and reserve new slot atomically so double-booking is prevented
-    await releaseAvailabilitySlotTx(tx, locked.availabilitySlotId);
-    const newSlot = await reserveAvailabilitySlotTx(
+    const originalDate = locked.originalBookingDate ?? locked.bookingDate;
+    const originalTime = locked.originalBookingTime ?? locked.bookingTime;
+
+    // Enforce approved 6-hour cutoff against the ORIGINAL scheduled booking datetime in IST
+    assertCustomerRescheduleCutoff(originalDate, originalTime, now);
+
+    // Resolve target slot inside the transaction to prevent TOCTOU races
+    const resolvedSlot = await resolveSlotAndPreferredTime(
       tx,
+      input.newBookingDate,
+      input.newPreferredTime,
+      input.slotId
+    );
+
+    assertFutureSlot(input.newBookingDate, resolvedSlot.preferredTime, now);
+
+    // Recalculate authoritative surcharges & totals without silently changing package/extra unit prices
+    const items = await tx.bookingItem.findMany({
+      where: { bookingId },
+      select: { totalPrice: true },
+    });
+    const extrasPrice = items.reduce((sum, item) => sum + item.totalPrice, 0);
+    const packagePrice = Math.max(
+      0,
+      locked.subtotal - locked.travelCharge - extrasPrice
+    );
+
+    const recalculated = calculatePricingFromRates({
+      occasion: PRISMA_TO_OCCASION[locked.occasion],
+      packagePrice,
+      extrasTotal: extrasPrice,
+      distanceKm: locked.distanceKm,
+      bookingDate: input.newBookingDate,
+      preferredTime: resolvedSlot.preferredTime,
+      now,
+    });
+
+    // Atomically swap slots using deterministic ascending-ID locking (prevents cross-slot 40P01 deadlocks)
+    const newSlot = await swapAvailabilitySlotTx(
+      tx,
+      locked.availabilitySlotId,
       input.newBookingDate,
       resolvedSlot.preferredTime,
       resolvedSlot.slotId
     );
 
-    return tx.booking.update({
+    const existingCustomization =
+      locked.customizationData &&
+      typeof locked.customizationData === 'object' &&
+      !Array.isArray(locked.customizationData)
+        ? (locked.customizationData as Record<string, unknown>)
+        : {};
+
+    const newBookingDateUtc = new Date(`${input.newBookingDate}T00:00:00.000Z`);
+    const reason = input.reason?.trim() ?? null;
+
+    const nextBooking = await tx.booking.update({
       where: { id: bookingId },
       data: {
-        bookingDate: new Date(`${input.newBookingDate}T00:00:00.000Z`),
+        bookingDate: newBookingDateUtc,
         bookingTime: resolvedSlot.preferredTime,
+        originalBookingDate: originalDate,
+        originalBookingTime: originalTime,
         availabilitySlotId: newSlot.id,
-        rescheduleRequestedDate: new Date(`${input.newBookingDate}T00:00:00.000Z`),
+        subtotal: recalculated.subtotal,
+        travelCharge: recalculated.travelCharge,
+        surchargeTotal: recalculated.surchargeTotal,
+        totalAmount: recalculated.total,
+        advanceAmount: recalculated.advance,
+        balanceAmount: recalculated.balance,
+        customizationData: {
+          ...existingCustomization,
+          pricingBreakdown: pricingToJson(recalculated),
+        } as Prisma.InputJsonValue,
+        rescheduleRequestedDate: newBookingDateUtc,
         rescheduleRequestedTime: resolvedSlot.preferredTime,
-        rescheduleReason: input.reason?.trim() ?? null,
+        rescheduleReason: reason,
         rescheduleStatus: 'APPROVED',
       },
     });
+
+    const historyEntry = await recordBookingStatusHistoryTx(tx, {
+      bookingId,
+      previousStatus: locked.bookingStatus,
+      newStatus: locked.bookingStatus,
+      actorType: 'CUSTOMER',
+      actorId: customerId,
+      reason: reason ?? 'Customer rescheduled booking',
+      metadata: {
+        event: 'BOOKING_RESCHEDULED',
+        previousBookingDate: formatUtcDateOnly(locked.bookingDate),
+        previousBookingTime: locked.bookingTime,
+        newBookingDate: input.newBookingDate,
+        newBookingTime: resolvedSlot.preferredTime,
+        originalBookingDate: formatUtcDateOnly(originalDate),
+        originalBookingTime: originalTime,
+        previousSlotId: locked.availabilitySlotId,
+        newSlotId: newSlot.id,
+        previousTotalAmount: locked.totalAmount,
+        newTotalAmount: recalculated.total,
+      },
+    });
+
+    return {
+      updated: nextBooking,
+      preferredTime: resolvedSlot.preferredTime,
+      historyId: historyEntry.id,
+    };
   });
 
-  await createNotification({
-    userId: customerId,
-    title: `Booking Rescheduled (${updated.bookingNumber})`,
-    message: `Your booking ${updated.bookingNumber} has been rescheduled to ${input.newBookingDate} at ${resolvedSlot.preferredTime}.`,
-    type: 'BOOKING_RESCHEDULED',
-    audience: 'CUSTOMER',
-    relatedBookingId: updated.id,
-    dedupeKey: `CUSTOMER:BOOKING_RESCHEDULED:${updated.id}:${input.newBookingDate}:${resolvedSlot.preferredTime}`,
-  });
+  await safeNotify(
+    { event: 'BOOKING_RESCHEDULED', bookingId: updated.id },
+    () =>
+      createNotification({
+        userId: customerId,
+        title: `Booking Rescheduled (${updated.bookingNumber})`,
+        message: `Your booking ${updated.bookingNumber} has been rescheduled to ${input.newBookingDate} at ${preferredTime}. Updated total: ₹${updated.totalAmount}.`,
+        type: 'BOOKING_RESCHEDULED',
+        audience: 'CUSTOMER',
+        relatedBookingId: updated.id,
+        dedupeKey: `CUSTOMER:BOOKING_RESCHEDULED:${updated.id}:${historyId}`,
+      })
+  );
 
-  await notifyAllAdmins({
-    title: `Booking Rescheduled (${updated.bookingNumber})`,
-    message: `Booking ${updated.bookingNumber} moved to ${input.newBookingDate} at ${resolvedSlot.preferredTime}.`,
-    type: 'NEW_BOOKING',
-    relatedBookingId: updated.id,
-    dedupeKeyPrefix: `ADMIN:BOOKING_RESCHEDULED:${updated.id}:${input.newBookingDate}:${resolvedSlot.preferredTime}`,
-  });
+  await safeNotify(
+    { event: 'BOOKING_RESCHEDULED_ADMIN', bookingId: updated.id },
+    () =>
+      notifyAllAdmins({
+        title: `Booking Rescheduled (${updated.bookingNumber})`,
+        message: `Booking ${updated.bookingNumber} moved to ${input.newBookingDate} at ${preferredTime}. Updated total: ₹${updated.totalAmount}.`,
+        type: 'BOOKING_RESCHEDULED_ADMIN',
+        relatedBookingId: updated.id,
+        dedupeKeyPrefix: `ADMIN:BOOKING_RESCHEDULED:${updated.id}:${historyId}`,
+      })
+  );
 
   return updated;
 }
