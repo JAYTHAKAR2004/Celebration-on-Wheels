@@ -1367,6 +1367,11 @@ export async function processRefundWebhookTx(
     return { processed: false, notify: null };
   }
 
+  const paymentRef = await tx.payment.findFirst({
+    where: { gatewayPaymentId: entity.payment_id },
+    select: { id: true, bookingId: true },
+  });
+
   const normalizedCurrency = (entity.currency ?? '').toUpperCase();
   if (normalizedCurrency !== 'INR') {
     await tx.auditLog.create({
@@ -1374,10 +1379,11 @@ export async function processRefundWebhookTx(
         adminUserId: null,
         action: 'WEBHOOK_REFUND_CURRENCY_MISMATCH',
         entityType: 'Payment',
-        entityId: entity.payment_id,
+        entityId: paymentRef?.id ?? entity.payment_id,
         newData: {
           event: params.event,
           eventId: params.eventId,
+          gatewayPaymentId: entity.payment_id,
           gatewayRefundId: entity.id,
           currency: entity.currency ?? null,
           expectedCurrency: 'INR',
@@ -1386,11 +1392,6 @@ export async function processRefundWebhookTx(
     });
     return { processed: false, notify: null };
   }
-
-  const paymentRef = await tx.payment.findFirst({
-    where: { gatewayPaymentId: entity.payment_id },
-    select: { id: true, bookingId: true },
-  });
 
   if (!paymentRef) {
     await tx.auditLog.create({
