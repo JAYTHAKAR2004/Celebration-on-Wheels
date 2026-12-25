@@ -1,5 +1,7 @@
+import crypto from 'crypto';
 import { z } from 'zod';
 import { isValid24HourTime, isValidCalendarDate } from '../utils/datetime';
+import { ValidationError } from '../utils/errors';
 
 const occasionSchema = z.enum(['birthday', 'anniversary', 'wedding', 'new-baby']);
 const carTypeSchema = z.enum(['sedan', 'suv', 'tata-tiago', 'wagonr', 'suzuki-celerio-gl']);
@@ -439,6 +441,92 @@ export const bookingIdParamSchema = z.object({
     id: cuidIdSchema('Invalid booking ID'),
   }),
 });
+
+export const IDEMPOTENCY_KEY_MAX_LENGTH = 128;
+const IDEMPOTENCY_KEY_REGEX = /^[\x21-\x7E]{1,128}$/;
+
+export function parseIdempotencyKeyHeader(
+  rawHeader: string | string[] | undefined
+): string | undefined {
+  if (rawHeader === undefined) {
+    return undefined;
+  }
+
+  if (Array.isArray(rawHeader)) {
+    throw new ValidationError('Validation failed', {
+      'headers.idempotency-key': ['Duplicate Idempotency-Key headers are not allowed'],
+    });
+  }
+
+  const trimmed = rawHeader.trim();
+  if (trimmed.length === 0) {
+    throw new ValidationError('Validation failed', {
+      'headers.idempotency-key': ['Idempotency-Key must be between 1 and 128 characters'],
+    });
+  }
+
+  if (trimmed.length > IDEMPOTENCY_KEY_MAX_LENGTH) {
+    throw new ValidationError('Validation failed', {
+      'headers.idempotency-key': [
+        `Idempotency-Key must not exceed ${IDEMPOTENCY_KEY_MAX_LENGTH} characters`,
+      ],
+    });
+  }
+
+  if (!IDEMPOTENCY_KEY_REGEX.test(trimmed)) {
+    throw new ValidationError('Validation failed', {
+      'headers.idempotency-key': [
+        'Idempotency-Key must contain only printable ASCII token characters (no spaces)',
+      ],
+    });
+  }
+
+  return trimmed;
+}
+
+function canonicalizeForHash(value: unknown): unknown {
+  if (value === null || value === undefined || typeof value !== 'object') {
+    return value;
+  }
+  if (Array.isArray(value)) {
+    return value.map(canonicalizeForHash);
+  }
+  const obj = value as Record<string, unknown>;
+  const sorted: Record<string, unknown> = {};
+  for (const key of Object.keys(obj).sort()) {
+    sorted[key] = canonicalizeForHash(obj[key]);
+  }
+  return sorted;
+}
+
+/**
+ * Deterministic SHA-256 fingerprint over all validated, normalized booking fields
+ * that materially affect booking creation or payment processing.
+ */
+export function computeBookingRequestHash(input: CreateBookingInput): string {
+  const normalized = {
+    packageId: input.packageId ?? null,
+    occasion: input.occasion ?? null,
+    packageTier: input.packageTier ?? null,
+    carType: input.carType,
+    carColor: input.carColor?.trim() ?? null,
+    extras: [...new Set(input.extras)].sort(),
+    bookingDate: input.bookingDate,
+    slotId: input.slotId ?? null,
+    preferredTime: input.preferredTime ?? null,
+    fullAddress: input.fullAddress.trim(),
+    landmark: input.landmark?.trim() ?? null,
+    distanceKm: input.distanceKm,
+    bannerMessage: input.bannerMessage?.trim() ?? null,
+    customizationData: input.customizationData ?? null,
+    upiTransactionId: input.upiTransactionId?.trim() ?? null,
+  };
+
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify(canonicalizeForHash(normalized)))
+    .digest('hex');
+}
 
 export type QuoteBookingInput = z.infer<typeof quoteBookingSchema>['body'];
 export type CreateBookingInput = z.infer<typeof createBookingSchema>['body'];

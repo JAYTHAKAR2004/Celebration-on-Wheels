@@ -1,5 +1,7 @@
 import crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import request from 'supertest';
+import * as pricingService from '../src/services/pricing.service';
 
 // Stateful in-memory Prisma store for deterministic API integration tests
 const db = {
@@ -31,6 +33,7 @@ const db = {
   ] as any[],
   slots: [] as any[],
   bookings: [] as any[],
+  bookingIdempotencies: [] as any[],
   payments: [] as any[],
   notifications: [] as any[],
   auditLogs: [] as any[],
@@ -43,6 +46,26 @@ const nextCuid = (prefix = 'cmock') => `${prefix}${String(seq++).padStart(20, '0
 const mockPrisma: any = {
   $queryRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
     const sql = strings.join(' ');
+    if (sql.includes('INSERT INTO "BookingIdempotency"')) {
+      const [id, userId, key, requestHash, expiresAt] = values;
+      const exists = db.bookingIdempotencies.some(
+        (r) => r.userId === userId && r.key === key
+      );
+      if (!exists) {
+        db.bookingIdempotencies.push({
+          id,
+          userId,
+          key,
+          requestHash,
+          bookingId: null,
+          expiresAt,
+          createdAt: new Date(),
+          updatedAt: new Date(),
+        });
+        return [{ id }];
+      }
+      return [];
+    }
     if (sql.includes('FROM "Booking"') && sql.includes('FOR UPDATE')) {
       if (sql.includes('"customerId" =')) {
         const [bookingId, customerId] = values;
@@ -93,6 +116,19 @@ const mockPrisma: any = {
   }),
   $executeRaw: jest.fn(async (strings: TemplateStringsArray, ...values: any[]) => {
     const sql = strings.join(' ');
+    if (sql.includes('DELETE FROM "BookingIdempotency"')) {
+      const [userId, key, nowDate] = values;
+      const nowMs = nowDate instanceof Date ? nowDate.getTime() : Date.now();
+      let deleted = 0;
+      for (let i = db.bookingIdempotencies.length - 1; i >= 0; i -= 1) {
+        const rec = db.bookingIdempotencies[i];
+        if (rec.userId === userId && rec.key === key && rec.expiresAt.getTime() <= nowMs) {
+          db.bookingIdempotencies.splice(i, 1);
+          deleted += 1;
+        }
+      }
+      return deleted;
+    }
     if (sql.includes('INSERT INTO "AvailabilitySlot"')) {
       const [id, dateOnly, startTime, endTime, maxBookings] = values;
       const targetIso = dateOnly.toISOString().slice(0, 10);
@@ -128,7 +164,20 @@ const mockPrisma: any = {
     return 1;
   }),
   $transaction: jest.fn(async (arg: any) => {
-    if (typeof arg === 'function') return arg(mockPrisma);
+    if (typeof arg === 'function') {
+      // Snapshot slot counts & idempotency rows so simulated errors roll back like PostgreSQL
+      const slotSnapshots = db.slots.map((s) => ({ ...s }));
+      const idemSnapshots = db.bookingIdempotencies.map((r) => ({ ...r }));
+      try {
+        return await arg(mockPrisma);
+      } catch (err) {
+        db.slots.length = 0;
+        db.slots.push(...slotSnapshots);
+        db.bookingIdempotencies.length = 0;
+        db.bookingIdempotencies.push(...idemSnapshots);
+        throw err;
+      }
+    }
     return Promise.all(arg);
   }),
   user: {
@@ -202,15 +251,65 @@ const mockPrisma: any = {
     }),
   },
   decorationPackage: {
-    findUnique: jest.fn(async ({ where }: any) => {
+    findUnique: jest.fn(async ({ where, include }: any) => {
+      let pkg: any = null;
       if (where?.id) {
-        return db.packages.find((p) => p.id === where.id) ?? null;
+        pkg = db.packages.find((p) => p.id === where.id) ?? null;
+      } else {
+        const occ = where?.occasion_tier?.occasion;
+        const tier = where?.occasion_tier?.tier;
+        pkg = db.packages.find((p) => p.occasion === occ && p.tier === tier) ?? null;
       }
-      const occ = where?.occasion_tier?.occasion;
-      const tier = where?.occasion_tier?.tier;
-      return db.packages.find((p) => p.occasion === occ && p.tier === tier) ?? null;
+      if (!pkg) return null;
+      const carFilter = include?.prices?.where?.carType;
+      return {
+        ...pkg,
+        prices: carFilter ? pkg.prices.filter((pr: any) => pr.carType === carFilter) : pkg.prices,
+      };
     }),
     findMany: jest.fn(async () => db.packages),
+  },
+  bookingIdempotency: {
+    findUnique: jest.fn(async ({ where, include }: any) => {
+      const rec = db.bookingIdempotencies.find(
+        (r) => r.userId === where?.userId_key?.userId && r.key === where?.userId_key?.key
+      );
+      if (!rec) return null;
+      if (!include?.booking) return rec;
+      const b = db.bookings.find((x) => x.id === rec.bookingId) ?? null;
+      return {
+        ...rec,
+        booking: b
+          ? {
+              ...b,
+              package: db.packages.find((p) => p.id === b.packageId),
+              items: b.items ?? [],
+              payments: db.payments.filter((p) => p.bookingId === b.id),
+            }
+          : null,
+      };
+    }),
+    update: jest.fn(async ({ where, data }: any) => {
+      const rec = db.bookingIdempotencies.find((r) => r.id === where.id);
+      if (rec) Object.assign(rec, data, { updatedAt: new Date() });
+      return rec;
+    }),
+    deleteMany: jest.fn(async ({ where }: any) => {
+      let count = 0;
+      const lteMs = where?.expiresAt?.lte instanceof Date ? where.expiresAt.lte.getTime() : null;
+      for (let i = db.bookingIdempotencies.length - 1; i >= 0; i -= 1) {
+        const rec = db.bookingIdempotencies[i];
+        if (
+          (!where?.userId || rec.userId === where.userId) &&
+          (!where?.key || rec.key === where.key) &&
+          (lteMs === null || rec.expiresAt.getTime() <= lteMs)
+        ) {
+          db.bookingIdempotencies.splice(i, 1);
+          count += 1;
+        }
+      }
+      return { count };
+    }),
   },
   extraService: {
     findMany: jest.fn(async ({ where }: any = {}) => {
@@ -1005,6 +1104,157 @@ describe('Celebration on Wheels Backend API Integration', () => {
       expect(createByIds.body.data.booking.occasion).toBe('BIRTHDAY');
       expect(createByIds.body.data.booking.bookingTime).toBe('15:00');
       expect(createByIds.body.data.booking.availabilitySlotId).toBe(explicitSlotId);
+    });
+  });
+
+  describe('Phase 3: Booking Reference Collisions & Idempotency Header Validation', () => {
+    const plusDays = (baseIso: string, days: number): string => {
+      const d = new Date(`${baseIso}T00:00:00.000Z`);
+      d.setUTCDate(d.getUTCDate() + days);
+      return d.toISOString().slice(0, 10);
+    };
+
+    it('skips an existing bookingNumber during pre-check collision', async () => {
+      const existingNumber = db.bookings[0].bookingNumber;
+      const freshNumber = 'COW-ZZZZ99';
+      const spy = jest
+        .spyOn(pricingService, 'generateBookingNumber')
+        .mockReturnValueOnce(existingNumber)
+        .mockReturnValueOnce(freshNumber);
+
+      try {
+        const res = await request(app)
+          .post('/api/v1/bookings')
+          .set('Authorization', `Bearer ${customerAToken}`)
+          .send({
+            occasion: 'birthday',
+            carType: 'sedan',
+            packageTier: 'tier1',
+            extras: [],
+            bookingDate: plusDays(futureDate, 14),
+            preferredTime: '10:00',
+            fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+            distanceKm: 5,
+          });
+        expect(res.status).toBe(201);
+        expect(res.body.data.booking.bookingNumber).toBe(freshNumber);
+        expect(spy).toHaveBeenCalledTimes(2);
+      } finally {
+        spy.mockRestore();
+      }
+    });
+
+    it('retries in a new transaction on P2002 bookingNumber collision without double-consuming slot capacity', async () => {
+      const retryDate = plusDays(futureDate, 15);
+      const retrySlotId = 'csltretry0000000000000001';
+      db.slots.push({
+        id: retrySlotId,
+        date: new Date(`${retryDate}T00:00:00.000Z`),
+        startTime: '09:00',
+        endTime: '12:00',
+        maxBookings: 3,
+        currentBookings: 0,
+        isActive: true,
+        isBlackout: false,
+      });
+
+      const originalCreate = mockPrisma.booking.create.getMockImplementation();
+      let failedOnce = false;
+      mockPrisma.booking.create.mockImplementationOnce(async () => {
+        failedOnce = true;
+        throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: '5.22.0',
+          meta: { target: ['bookingNumber'] },
+        });
+      });
+
+      try {
+        const txCallsBefore = mockPrisma.$transaction.mock.calls.length;
+        const res = await request(app)
+          .post('/api/v1/bookings')
+          .set('Authorization', `Bearer ${customerAToken}`)
+          .send({
+            occasion: 'birthday',
+            carType: 'sedan',
+            packageTier: 'tier1',
+            extras: [],
+            bookingDate: retryDate,
+            slotId: retrySlotId,
+            fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+            distanceKm: 5,
+          });
+
+        expect(failedOnce).toBe(true);
+        expect(res.status).toBe(201);
+        expect(mockPrisma.$transaction.mock.calls.length - txCallsBefore).toBe(2);
+        const slot = db.slots.find((s) => s.id === retrySlotId);
+        expect(slot.currentBookings).toBe(1);
+      } finally {
+        if (originalCreate) mockPrisma.booking.create.mockImplementation(originalCreate);
+      }
+    });
+
+    it('does not retry unrelated P2002 errors', async () => {
+      mockPrisma.booking.create.mockImplementationOnce(async () => {
+        throw new Prisma.PrismaClientKnownRequestError('Unique constraint failed', {
+          code: 'P2002',
+          clientVersion: '5.22.0',
+          meta: { target: ['email'] },
+        });
+      });
+
+      const txCallsBefore = mockPrisma.$transaction.mock.calls.length;
+      const res = await request(app)
+        .post('/api/v1/bookings')
+        .set('Authorization', `Bearer ${customerAToken}`)
+        .send({
+          occasion: 'birthday',
+          carType: 'sedan',
+          packageTier: 'tier1',
+          extras: [],
+          bookingDate: plusDays(futureDate, 16),
+          preferredTime: '10:00',
+          fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+          distanceKm: 5,
+        });
+
+      expect(res.status).toBe(409);
+      expect(mockPrisma.$transaction.mock.calls.length - txCallsBefore).toBe(1);
+    });
+
+    it('rejects empty, whitespace-only, and oversized Idempotency-Key headers with 400', async () => {
+      for (const badKey of ['', '   ', 'k'.repeat(129), 'key with spaces']) {
+        const res = await request(app)
+          .post('/api/v1/bookings')
+          .set('Authorization', `Bearer ${customerAToken}`)
+          .set('Idempotency-Key', badKey)
+          .send({
+            occasion: 'birthday',
+            carType: 'sedan',
+            packageTier: 'tier1',
+            extras: [],
+            bookingDate: plusDays(futureDate, 17),
+            preferredTime: '10:00',
+            fullAddress: '42 Satellite Road, Near Star Bazaar, Ahmedabad',
+            distanceKm: 5,
+          });
+        expect(res.status).toBe(400);
+        expect(res.body.error.code).toBe('VALIDATION_ERROR');
+      }
+    });
+
+    it('returns empty extras array in GET /api/v1/packages when DB catalog has no active extras', async () => {
+      const savedExtras = [...db.extras];
+      db.extras.length = 0;
+      try {
+        const res = await request(app).get('/api/v1/packages');
+        expect(res.status).toBe(200);
+        expect(res.body.data.source).toBe('database');
+        expect(res.body.data.extras).toEqual([]);
+      } finally {
+        db.extras.push(...savedExtras);
+      }
     });
   });
 });

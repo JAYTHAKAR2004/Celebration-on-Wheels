@@ -1,6 +1,9 @@
 import type { NextFunction, Request, Response } from 'express';
 import { paginatedResponse, successResponse } from '../../utils/response';
-import type { GetBookingsQuery } from '../../validators/booking.validator';
+import {
+  parseIdempotencyKeyHeader,
+  type GetBookingsQuery,
+} from '../../validators/booking.validator';
 import * as bookingsService from './bookings.service';
 
 export async function quoteController(
@@ -22,7 +25,15 @@ export async function createBookingController(
   next: NextFunction
 ): Promise<void> {
   try {
-    const booking = await bookingsService.createBooking(req.user!.userId, req.body);
+    const idempotencyKey = parseIdempotencyKeyHeader(req.headers['idempotency-key']);
+    const { booking, replayed } = await bookingsService.createBooking(
+      req.user!.userId,
+      req.body,
+      idempotencyKey
+    );
+    if (replayed) {
+      res.setHeader('Idempotency-Replayed', 'true');
+    }
     res.status(201).json(successResponse({ booking }));
   } catch (err) {
     next(err);

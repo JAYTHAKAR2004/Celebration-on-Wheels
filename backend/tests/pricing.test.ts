@@ -1,5 +1,8 @@
+import crypto from 'crypto';
+import { Prisma } from '@prisma/client';
 import {
   calculatePricing,
+  calculatePricingFromRates,
   generateBookingNumber,
   getPackagePrice,
   validatePricingInput,
@@ -9,7 +12,14 @@ import {
   isValidCalendarDate,
   parseIstDateTime,
 } from '../src/utils/datetime';
-import { assertFutureSlot } from '../src/modules/bookings/bookings.service';
+import {
+  assertFutureSlot,
+  isBookingNumberUniqueConstraintError,
+} from '../src/modules/bookings/bookings.service';
+import {
+  computeBookingRequestHash,
+  parseIdempotencyKeyHeader,
+} from '../src/validators/booking.validator';
 
 describe('Backend Pricing Service', () => {
   it('returns exact catalog prices across all occasions and car types', () => {
@@ -185,5 +195,131 @@ describe('Backend Pricing Service', () => {
     expect(() =>
       assertFutureSlot('2026-12-20', '10:00', new Date('2026-12-20T04:32:00.000Z'))
     ).toThrow('Booking date and time cannot be in the past');
+  });
+
+  it('generates 1,000 cryptographically secure COW-XXXXXX booking references using crypto.randomInt', () => {
+    const allowedPattern = /^COW-[ABCDEFGHJKLMNPQRSTUVWXYZ23456789]{6}$/;
+    const randomIntSpy = jest.spyOn(crypto, 'randomInt');
+    const mathRandomSpy = jest.spyOn(Math, 'random');
+
+    try {
+      const generated = new Set<string>();
+      for (let i = 0; i < 1000; i += 1) {
+        const ref = generateBookingNumber();
+        expect(ref).toMatch(allowedPattern);
+        expect(ref.slice(4)).not.toMatch(/[01IO]/);
+        generated.add(ref);
+      }
+
+      expect(randomIntSpy).toHaveBeenCalledTimes(6000);
+      expect(mathRandomSpy).not.toHaveBeenCalled();
+      expect(generated.size).toBeGreaterThan(990);
+    } finally {
+      randomIntSpy.mockRestore();
+      mathRandomSpy.mockRestore();
+    }
+  });
+
+  it('computes authoritative rate-based pricing identically to existing surcharge and travel rules', () => {
+    const breakdown = calculatePricingFromRates({
+      packagePrice: 5000,
+      extrasTotal: 1000,
+      occasion: 'wedding',
+      distanceKm: 13, // 5 km billable -> ₹50
+      bookingDate: '2026-12-05', // Saturday (+15% weekend + 15% wedding)
+      preferredTime: '22:30', // Late-night (+20%)
+      now: new Date('2026-12-01T04:30:00.000Z'),
+    });
+
+    expect(breakdown.billableKm).toBe(5);
+    expect(breakdown.travelCharge).toBe(50);
+    expect(breakdown.subtotal).toBe(6050);
+    expect(breakdown.surcharges.map((s) => s.id)).toEqual([
+      'weekend',
+      'wedding',
+      'late-night',
+    ]);
+    const expectedSurcharge =
+      Math.round(6050 * 0.15) + Math.round(6050 * 0.15) + Math.round(6050 * 0.2);
+    expect(breakdown.surchargeTotal).toBe(expectedSurcharge);
+    expect(breakdown.total).toBe(6050 + expectedSurcharge);
+    expect(breakdown.advance).toBe(Math.round(breakdown.total * 0.3));
+    expect(breakdown.balance).toBe(breakdown.total - breakdown.advance);
+  });
+
+  it('validates Idempotency-Key headers and computes deterministic SHA-256 payload fingerprints', () => {
+    expect(parseIdempotencyKeyHeader(undefined)).toBeUndefined();
+    expect(parseIdempotencyKeyHeader('  idem-key_123.abc  ')).toBe('idem-key_123.abc');
+    expect(() => parseIdempotencyKeyHeader('')).toThrow('Validation failed');
+    expect(() => parseIdempotencyKeyHeader('   ')).toThrow('Validation failed');
+    expect(() => parseIdempotencyKeyHeader('a'.repeat(129))).toThrow('Validation failed');
+    expect(() => parseIdempotencyKeyHeader('bad key with spaces')).toThrow(
+      'Validation failed'
+    );
+    expect(() => parseIdempotencyKeyHeader(['key1', 'key2'])).toThrow('Validation failed');
+
+    const basePayload = {
+      occasion: 'birthday' as const,
+      carType: 'sedan' as const,
+      packageTier: 'tier1' as const,
+      extras: ['photographer-1hr' as const, 'extra-balloon-bunch' as const],
+      bookingDate: '2026-12-20',
+      preferredTime: '14:00',
+      fullAddress: '42 Satellite Road, Ahmedabad',
+      distanceKm: 5,
+      customizationData: { b: 2, a: { y: true, x: 1 } },
+    };
+
+    const reorderedPayload = {
+      ...basePayload,
+      extras: [
+        'extra-balloon-bunch' as const,
+        'photographer-1hr' as const,
+        'extra-balloon-bunch' as const,
+      ],
+      fullAddress: '  42 Satellite Road, Ahmedabad  ',
+      customizationData: { a: { x: 1, y: true }, b: 2 },
+    };
+
+    const changedPayload = {
+      ...basePayload,
+      distanceKm: 12,
+    };
+
+    expect(computeBookingRequestHash(basePayload)).toBe(
+      computeBookingRequestHash(reorderedPayload)
+    );
+    expect(computeBookingRequestHash(basePayload)).not.toBe(
+      computeBookingRequestHash(changedPayload)
+    );
+  });
+
+  it('identifies P2002 bookingNumber constraint errors exclusively', () => {
+    const bookingNumArrayErr = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed',
+      { code: 'P2002', clientVersion: '5.22.0', meta: { target: ['bookingNumber'] } }
+    );
+    const bookingNumStringErr = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed',
+      {
+        code: 'P2002',
+        clientVersion: '5.22.0',
+        meta: { target: 'Booking_bookingNumber_key' },
+      }
+    );
+    const unrelatedP2002 = new Prisma.PrismaClientKnownRequestError(
+      'Unique constraint failed',
+      { code: 'P2002', clientVersion: '5.22.0', meta: { target: ['email'] } }
+    );
+    const nonP2002 = new Prisma.PrismaClientKnownRequestError('Record not found', {
+      code: 'P2025',
+      clientVersion: '5.22.0',
+    });
+
+    expect(isBookingNumberUniqueConstraintError(bookingNumArrayErr)).toBe(true);
+    expect(isBookingNumberUniqueConstraintError(bookingNumStringErr)).toBe(true);
+    expect(isBookingNumberUniqueConstraintError(unrelatedP2002)).toBe(false);
+    expect(isBookingNumberUniqueConstraintError(nonP2002)).toBe(false);
+    expect(isBookingNumberUniqueConstraintError(new Error('other'))).toBe(false);
   });
 });
