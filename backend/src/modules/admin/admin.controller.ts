@@ -8,6 +8,7 @@ import type {
 } from '../../validators/admin.validator';
 import type { GetUsersQuery } from '../../validators/user.validator';
 import { parseOptionalIdempotencyKey } from '../../services/refund-ledger.service';
+import * as razorpayRefundService from '../payments/razorpay-refund.service';
 import * as adminService from './admin.service';
 
 function getAuditMeta(req: Request) {
@@ -115,6 +116,62 @@ export async function refundPaymentController(
       res.setHeader('Idempotency-Replayed', 'true');
     }
     res.status(200).json(successResponse({ payment }));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function initiateGatewayRefundController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const idempotencyKey = parseOptionalIdempotencyKey(
+      req.headers['idempotency-key']
+    );
+    const result = await razorpayRefundService.initiateGatewayRefund(
+      req.params.id,
+      req.body,
+      getAuditMeta(req),
+      idempotencyKey
+    );
+    if (result.replayed) {
+      res.setHeader('Idempotency-Replayed', 'true');
+    }
+    const statusCode = result.reconciliationRequired ? 202 : 200;
+    res.status(statusCode).json(successResponse(result));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function listPaymentRefundsController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const history = await razorpayRefundService.getPaymentRefundHistory(
+      req.params.id
+    );
+    res.status(200).json(successResponse(history));
+  } catch (err) {
+    next(err);
+  }
+}
+
+export async function reconcilePaymentRefundsController(
+  req: Request,
+  res: Response,
+  next: NextFunction
+): Promise<void> {
+  try {
+    const report = await razorpayRefundService.reconcilePaymentRefunds(
+      req.params.id,
+      getAuditMeta(req)
+    );
+    res.status(200).json(successResponse({ reconciliation: report }));
   } catch (err) {
     next(err);
   }

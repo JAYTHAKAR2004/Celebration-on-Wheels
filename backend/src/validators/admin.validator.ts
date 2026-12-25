@@ -83,6 +83,23 @@ export const adminRecordRefundSchema = z.object({
   }),
 });
 
+export const adminPaymentIdParamSchema = z.object({
+  params: z.object({
+    id: z.string().cuid('Invalid payment ID'),
+  }),
+});
+
+export const adminGatewayRefundSchema = z.object({
+  params: z.object({
+    id: z.string().cuid('Invalid payment ID'),
+  }),
+  body: z.object({
+    amount: z.number().int().positive('Refund amount must be a positive integer'),
+    reason: z.string().trim().min(5, 'Reason must be at least 5 characters').max(500),
+    speed: z.enum(['normal', 'optimum']).default('normal'),
+  }),
+});
+
 export const adminCreatePackageSchema = z.object({
   body: z.object({
     occasion: occasionSchema,
