@@ -8,8 +8,10 @@ import {
   recordBookingStatusHistoryTx,
   type RefundEligibilityResult,
 } from '../../services/booking-lifecycle.service';
+import { getPaymentRefundCapacityTx } from '../../services/refund-ledger.service';
 import {
   BookingError,
+  ConflictError,
   NotFoundError,
   PaymentError,
   ValidationError,
@@ -614,14 +616,17 @@ export async function verifyManualPayment(
 export async function recordRefund(
   paymentId: string,
   input: AdminRecordRefundInput,
-  audit: AuditMeta
+  audit: AuditMeta,
+  idempotencyKey?: string
 ) {
   const now = new Date();
   const {
     payment: updatedPayment,
+    refundRecord,
     booking,
     remainingRefundableAmount,
     bookingPaymentStatus,
+    replayed,
   } = await prisma.$transaction(async (tx) => {
     // Resolve immutable bookingId first so we always lock parent Booking BEFORE child Payment
     const paymentRef = await tx.payment.findUnique({
@@ -664,6 +669,38 @@ export async function recordRefund(
     const lockedPayment = paymentRows[0];
     if (!lockedPayment) throw new NotFoundError('Payment');
 
+    // Idempotent duplicate-request guard when Idempotency-Key is supplied
+    if (idempotencyKey) {
+      const existingRefund = await tx.paymentRefund.findUnique({
+        where: { idempotencyKey },
+      });
+      if (existingRefund) {
+        if (
+          existingRefund.paymentId !== lockedPayment.id ||
+          existingRefund.amount !== input.amount ||
+          existingRefund.mode !== 'MANUAL_LEDGER'
+        ) {
+          throw new ConflictError(
+            'Idempotency-Key has already been used for a different refund request'
+          );
+        }
+
+        const currentPayment = await tx.payment.findUnique({
+          where: { id: lockedPayment.id },
+        });
+        const currentCapacity = await getPaymentRefundCapacityTx(tx, lockedPayment);
+
+        return {
+          payment: currentPayment!,
+          refundRecord: existingRefund,
+          booking: lockedBooking,
+          remainingRefundableAmount: currentCapacity.remainingRefundableAmount,
+          bookingPaymentStatus: lockedBooking.paymentStatus,
+          replayed: true,
+        };
+      }
+    }
+
     if (
       !['ADVANCE_PAID', 'PARTIALLY_PAID', 'PAID'].includes(lockedPayment.status)
     ) {
@@ -672,20 +709,40 @@ export async function recordRefund(
       );
     }
 
-    const previouslyRefunded = Math.max(0, lockedPayment.refundAmount ?? 0);
-    const remainingBefore = lockedPayment.amount - previouslyRefunded;
+    const capacity = await getPaymentRefundCapacityTx(tx, lockedPayment);
 
-    if (remainingBefore <= 0) {
-      throw new PaymentError('Payment has already been fully refunded');
-    }
-
-    if (input.amount > remainingBefore) {
+    if (capacity.remainingRefundableAmount <= 0) {
       throw new PaymentError(
-        `Refund amount (₹${input.amount}) exceeds remaining refundable amount (₹${remainingBefore})`
+        capacity.inFlightReservedAmount > 0
+          ? 'Payment has no remaining refundable balance due to in-flight refunds'
+          : 'Payment has already been fully refunded'
       );
     }
 
-    const cumulativeRefundAmount = previouslyRefunded + input.amount;
+    if (input.amount > capacity.remainingRefundableAmount) {
+      throw new PaymentError(
+        `Refund amount (₹${input.amount}) exceeds remaining refundable amount (₹${capacity.remainingRefundableAmount})`
+      );
+    }
+
+    const trimmedReason = input.reason.trim();
+    const createdRefund = await tx.paymentRefund.create({
+      data: {
+        paymentId: lockedPayment.id,
+        bookingId: lockedBooking.id,
+        amount: input.amount,
+        mode: 'MANUAL_LEDGER',
+        status: 'PROCESSED',
+        idempotencyKey: idempotencyKey ?? null,
+        reason: trimmedReason,
+        initiatedBy: audit.adminUserId,
+        processedAt: now,
+      },
+    });
+
+    // Materialized Payment.refundAmount reflects finalized refunds only (legacy + processed ledger)
+    const cumulativeRefundAmount =
+      capacity.effectiveProcessedRefundAmount + input.amount;
     const isFullyRefunded = cumulativeRefundAmount >= lockedPayment.amount;
     const nextPaymentStatus: PaymentStatus = isFullyRefunded
       ? 'REFUNDED'
@@ -696,7 +753,7 @@ export async function recordRefund(
       data: {
         status: nextPaymentStatus,
         refundAmount: cumulativeRefundAmount,
-        refundReason: input.reason.trim(),
+        refundReason: trimmedReason,
         refundedAt: now,
       },
     });
@@ -734,42 +791,50 @@ export async function recordRefund(
       },
       {
         status: nextPaymentStatus,
+        paymentRefundId: createdRefund.id,
         incrementAmount: input.amount,
         refundAmount: cumulativeRefundAmount,
         bookingPaymentStatus: nextBookingPaymentStatus,
-        reason: input.reason.trim(),
+        reason: trimmedReason,
         isManualLedgerRefund: true,
       }
     );
 
     return {
       payment: updated,
+      refundRecord: createdRefund,
       booking: lockedBooking,
-      remainingRefundableAmount: lockedPayment.amount - cumulativeRefundAmount,
+      remainingRefundableAmount:
+        capacity.remainingRefundableAmount - input.amount,
       bookingPaymentStatus: nextBookingPaymentStatus,
+      replayed: false,
     };
   });
 
-  await safeNotify(
-    { event: 'PAYMENT_REFUNDED', bookingId: booking.id },
-    () =>
-      createNotification({
-        userId: booking.customerId,
-        title: `Refund Recorded (${booking.bookingNumber})`,
-        message: `Our team recorded a manual refund of ₹${input.amount} (total refunded on this payment: ₹${updatedPayment.refundAmount}) for booking ${booking.bookingNumber}.`,
-        type: 'PAYMENT_REFUNDED',
-        audience: 'CUSTOMER',
-        relatedBookingId: booking.id,
-        dedupeKey: `CUSTOMER:PAYMENT_REFUNDED:${updatedPayment.id}:${updatedPayment.refundAmount}`,
-      })
-  );
+  if (!replayed) {
+    await safeNotify(
+      { event: 'PAYMENT_REFUNDED', bookingId: booking.id },
+      () =>
+        createNotification({
+          userId: booking.customerId,
+          title: `Refund Recorded (${booking.bookingNumber})`,
+          message: `Our team recorded a manual refund of ₹${input.amount} (total refunded on this payment: ₹${updatedPayment.refundAmount}) for booking ${booking.bookingNumber}.`,
+          type: 'PAYMENT_REFUNDED',
+          audience: 'CUSTOMER',
+          relatedBookingId: booking.id,
+          dedupeKey: `CUSTOMER:PAYMENT_REFUNDED:${updatedPayment.id}:${refundRecord.id}`,
+        })
+    );
+  }
 
   return {
     ...updatedPayment,
+    paymentRefund: refundRecord,
     recordedRefundIncrement: input.amount,
     remainingRefundableAmount,
     bookingPaymentStatus,
     isManualLedgerRefund: true,
+    replayed,
   };
 }
 

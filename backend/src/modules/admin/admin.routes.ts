@@ -12,8 +12,10 @@ import {
   adminCreatePackageSchema,
   adminDashboardSchema,
   adminExtraServiceIdParamSchema,
+  adminGatewayRefundSchema,
   adminModerateReviewSchema,
   adminPackageIdParamSchema,
+  adminPaymentIdParamSchema,
   adminRecordRefundSchema,
   adminReviewsSchema,
   adminUpdateAvailabilitySlotSchema,
@@ -53,6 +55,21 @@ export function createAdminRouter(): Router {
     '/payments/:id/refund',
     validate(adminRecordRefundSchema),
     adminController.refundPaymentController
+  );
+  router.post(
+    '/payments/:id/refund/gateway',
+    validate(adminGatewayRefundSchema),
+    adminController.initiateGatewayRefundController
+  );
+  router.get(
+    '/payments/:id/refunds',
+    validate(adminPaymentIdParamSchema),
+    adminController.listPaymentRefundsController
+  );
+  router.post(
+    '/payments/:id/refunds/reconcile',
+    validate(adminPaymentIdParamSchema),
+    adminController.reconcilePaymentRefundsController
   );
 
   router.get('/customers', validate(getUsersSchema), adminController.listCustomersController);

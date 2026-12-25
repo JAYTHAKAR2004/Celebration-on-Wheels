@@ -36,6 +36,7 @@ const db = {
   bookingStatusHistories: [] as any[],
   bookingIdempotencies: [] as any[],
   payments: [] as any[],
+  paymentRefunds: [] as any[],
   notifications: [] as any[],
   auditLogs: [] as any[],
   webhookEvents: [] as any[],
@@ -480,6 +481,25 @@ const mockPrisma: any = {
       db.payments.filter((p) => (!where?.status || p.status === where.status)).length
     ),
     aggregate: jest.fn(async () => ({ _sum: { amount: 0 } })),
+  },
+  paymentRefund: {
+    findUnique: jest.fn(async ({ where }: any) =>
+      db.paymentRefunds.find(
+        (r) =>
+          (where.id && r.id === where.id) ||
+          (where.idempotencyKey && r.idempotencyKey === where.idempotencyKey)
+      ) ?? null
+    ),
+    findMany: jest.fn(async ({ where }: any = {}) =>
+      db.paymentRefunds.filter(
+        (r) => !where?.paymentId || r.paymentId === where.paymentId
+      )
+    ),
+    create: jest.fn(async ({ data }: any) => {
+      const r = { id: nextCuid('crfd'), createdAt: new Date(), updatedAt: new Date(), ...data };
+      db.paymentRefunds.push(r);
+      return r;
+    }),
   },
   notification: {
     findUnique: jest.fn(async ({ where }: any) =>
