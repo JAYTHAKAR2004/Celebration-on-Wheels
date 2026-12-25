@@ -48,16 +48,13 @@ export async function getCatalog() {
     };
   });
 
-  const extras =
-    dbExtras.length > 0
-      ? dbExtras.map((ex) => ({
-          id: PRISMA_TO_EXTRA[ex.serviceId],
-          dbId: ex.id,
-          name: ex.name,
-          description: ex.description,
-          price: ex.price,
-        }))
-      : getAllExtraServices();
+  const extras = dbExtras.map((ex) => ({
+    id: PRISMA_TO_EXTRA[ex.serviceId],
+    dbId: ex.id,
+    name: ex.name,
+    description: ex.description,
+    price: ex.price,
+  }));
 
   return {
     packages,

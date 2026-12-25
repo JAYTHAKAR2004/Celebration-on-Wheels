@@ -1,3 +1,4 @@
+import crypto from 'crypto';
 import {
   TRAVEL_RULES,
   SURCHARGE_RATES,
@@ -242,31 +243,32 @@ export function getCarModelInfo(carType: CarType): CarModelInfo {
   };
 }
 
+export interface RateBasedPricingInput {
+  packagePrice: number;
+  extrasTotal: number;
+  occasion: OccasionType;
+  distanceKm: number;
+  bookingDate: string; // YYYY-MM-DD
+  preferredTime: string; // HH:mm
+  now?: Date;
+}
+
 /**
- * Calculate complete pricing breakdown
- * This is the core pricing engine - must match frontend exactly
+ * Pure rate-based pricing calculation using authoritative package & extras totals.
+ * Preserves travel, surcharge stacking, IST timezone, and 30% advance rules.
  */
-export function calculatePricing(input: PricingInput): PricingBreakdown {
-  const { occasion, carType, packageTier, extras, distanceKm, bookingDate, preferredTime, now } = input;
+export function calculatePricingFromRates(input: RateBasedPricingInput): PricingBreakdown {
+  const { packagePrice, extrasTotal, occasion, distanceKm, bookingDate, preferredTime, now } = input;
 
-  // 1. Package price
-  const packagePrice = getPackagePrice(occasion, packageTier, carType);
-
-  // 2. Extras total (deduplicate extras)
-  const uniqueExtras = [...new Set(extras)];
-  const extrasTotal = uniqueExtras.reduce((sum, extraId) => {
-    return sum + getExtraServicePrice(extraId);
-  }, 0);
-
-  // 3. Travel charge
+  // 1. Travel charge
   const safeDistance = Number.isFinite(distanceKm) ? Math.max(0, distanceKm) : TRAVEL_RULES.DEFAULT_DISTANCE_KM;
   const billableKm = Math.max(0, safeDistance - TRAVEL_RULES.FREE_KM);
   const travelCharge = Math.round(billableKm * TRAVEL_RULES.RATE_PER_EXTRA_KM);
 
-  // 4. Subtotal
+  // 2. Subtotal
   const subtotal = packagePrice + extrasTotal + travelCharge;
 
-  // 5. Surcharges
+  // 3. Surcharges
   const surcharges: SurchargeItem[] = [];
 
   // Weekend surcharge
@@ -309,7 +311,7 @@ export function calculatePricing(input: PricingInput): PricingBreakdown {
     });
   }
 
-  // 6. Totals
+  // 4. Totals
   const surchargeTotal = surcharges.reduce((sum, s) => sum + s.amount, 0);
   const total = subtotal + surchargeTotal;
   const advance = Math.round(total * ADVANCE_PERCENT);
@@ -330,13 +332,39 @@ export function calculatePricing(input: PricingInput): PricingBreakdown {
 }
 
 /**
- * Generate unique booking number (COW-XXXXXX)
+ * Calculate complete pricing breakdown from catalog constants (for seeding & unit tests)
+ */
+export function calculatePricing(input: PricingInput): PricingBreakdown {
+  const { occasion, carType, packageTier, extras, distanceKm, bookingDate, preferredTime, now } = input;
+
+  // 1. Package price
+  const packagePrice = getPackagePrice(occasion, packageTier, carType);
+
+  // 2. Extras total (deduplicate extras)
+  const uniqueExtras = [...new Set(extras)];
+  const extrasTotal = uniqueExtras.reduce((sum, extraId) => {
+    return sum + getExtraServicePrice(extraId);
+  }, 0);
+
+  return calculatePricingFromRates({
+    packagePrice,
+    extrasTotal,
+    occasion,
+    distanceKm,
+    bookingDate,
+    preferredTime,
+    now,
+  });
+}
+
+/**
+ * Generate cryptographically secure unique booking number (COW-XXXXXX)
  */
 export function generateBookingNumber(): string {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
   let code = '';
   for (let i = 0; i < 6; i += 1) {
-    code += chars[Math.floor(Math.random() * chars.length)];
+    code += chars[crypto.randomInt(0, chars.length)];
   }
   return `COW-${code}`;
 }

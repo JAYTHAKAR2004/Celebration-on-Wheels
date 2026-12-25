@@ -22,6 +22,7 @@ export function createApp(): Express {
     cors({
       origin: getCorsOrigins(),
       credentials: true,
+      exposedHeaders: ['Idempotency-Replayed'],
     })
   );
   app.use(compression());

@@ -1,16 +1,17 @@
-import type { Prisma } from '@prisma/client';
+import crypto from 'crypto';
+import { Prisma, type PrismaClient } from '@prisma/client';
 import { prisma } from '../../config/database';
 import {
-  calculatePricing,
+  calculatePricingFromRates,
   generateBookingNumber,
   pricingToJson,
-  type CarType,
-  type ExtraServiceId,
   type OccasionType,
   type PackageTier,
 } from '../../services/pricing.service';
 import {
+  AppError,
   BookingError,
+  ConflictError,
   NotFoundError,
   ValidationError,
 } from '../../utils/errors';
@@ -23,12 +24,13 @@ import {
   TIER_TO_PRISMA,
 } from '../../utils/mappers';
 import { parseIstDateTime } from '../../utils/datetime';
-import type {
-  CancelBookingInput,
-  CreateBookingInput,
-  GetBookingsQuery,
-  QuoteBookingInput,
-  RescheduleBookingInput,
+import {
+  computeBookingRequestHash,
+  type CancelBookingInput,
+  type CreateBookingInput,
+  type GetBookingsQuery,
+  type QuoteBookingInput,
+  type RescheduleBookingInput,
 } from '../../validators/booking.validator';
 import {
   isTimeWithinSlotWindow,
@@ -39,6 +41,29 @@ import {
   createNotification,
   notifyAllAdmins,
 } from '../notifications/notification.service';
+
+type PrismaDbClient = PrismaClient | Prisma.TransactionClient;
+
+const IDEMPOTENCY_TTL_MS = 24 * 60 * 60 * 1000; // 24 hours
+const MAX_BOOKING_TX_ATTEMPTS = 3;
+
+function generateIdempotencyCuid(): string {
+  return `c${crypto.randomBytes(12).toString('hex')}`;
+}
+
+export function isBookingNumberUniqueConstraintError(err: unknown): boolean {
+  if (!(err instanceof Prisma.PrismaClientKnownRequestError) || err.code !== 'P2002') {
+    return false;
+  }
+  const target = err.meta?.target;
+  if (typeof target === 'string') {
+    return target === 'Booking_bookingNumber_key' || target === 'bookingNumber';
+  }
+  if (Array.isArray(target)) {
+    return target.length === 1 && target[0] === 'bookingNumber';
+  }
+  return false;
+}
 
 export function assertFutureSlot(
   bookingDate: string,
@@ -55,6 +80,7 @@ export function assertFutureSlot(
 }
 
 async function resolveSlotAndPreferredTime(
+  client: PrismaDbClient,
   bookingDate: string,
   preferredTime?: string,
   slotId?: string
@@ -66,7 +92,7 @@ async function resolveSlotAndPreferredTime(
     return { preferredTime };
   }
 
-  const slot = await prisma.availabilitySlot.findUnique({
+  const slot = await client.availabilitySlot.findUnique({
     where: { id: slotId },
   });
   if (!slot) {
@@ -88,8 +114,13 @@ async function resolveSlotAndPreferredTime(
   return { preferredTime: effectiveTime, slotId: slot.id };
 }
 
-export async function calculateServerQuote(input: QuoteBookingInput) {
+async function resolveAuthoritativeQuoteTx(
+  client: PrismaDbClient,
+  input: QuoteBookingInput,
+  now: Date = new Date()
+) {
   const resolvedSlot = await resolveSlotAndPreferredTime(
+    client,
     input.bookingDate,
     input.preferredTime,
     input.slotId
@@ -100,7 +131,7 @@ export async function calculateServerQuote(input: QuoteBookingInput) {
   let resolvedTier: PackageTier;
 
   const dbPackage = input.packageId
-    ? await prisma.decorationPackage.findUnique({
+    ? await client.decorationPackage.findUnique({
         where: { id: input.packageId },
         include: {
           prices: {
@@ -114,7 +145,7 @@ export async function calculateServerQuote(input: QuoteBookingInput) {
             'Occasion and packageTier are required when packageId is not provided'
           );
         }
-        return prisma.decorationPackage.findUnique({
+        return client.decorationPackage.findUnique({
           where: {
             occasion_tier: {
               occasion: OCCASION_TO_PRISMA[input.occasion],
@@ -129,10 +160,19 @@ export async function calculateServerQuote(input: QuoteBookingInput) {
         });
       })();
 
+  if (!dbPackage) {
+    throw new ValidationError(
+      input.packageId
+        ? 'Invalid packageId: decoration package not found'
+        : 'Selected decoration package is not available'
+    );
+  }
+
+  if (!dbPackage.isActive) {
+    throw new ValidationError('Selected decoration package is currently inactive');
+  }
+
   if (input.packageId) {
-    if (!dbPackage) {
-      throw new ValidationError('Invalid packageId: decoration package not found');
-    }
     resolvedOccasion = PRISMA_TO_OCCASION[dbPackage.occasion];
     resolvedTier = PRISMA_TO_TIER[dbPackage.tier];
 
@@ -147,79 +187,69 @@ export async function calculateServerQuote(input: QuoteBookingInput) {
     resolvedTier = input.packageTier!;
   }
 
-  // Base calculation from authoritative pricing service
-  const baseBreakdown = calculatePricing({
+  const dbPkgPrice = dbPackage.prices[0]?.price;
+  if (dbPkgPrice === undefined) {
+    throw new ValidationError(
+      `Selected package does not have pricing configured for vehicle type "${input.carType}"`
+    );
+  }
+
+  const uniqueExtraSlugs = [...new Set(input.extras)];
+  const dbExtraServiceIds = uniqueExtraSlugs.map((e) => EXTRA_TO_PRISMA[e]);
+  let dbExtras: Array<{ id: string; serviceId: string; price: number; isActive: boolean }> = [];
+
+  if (dbExtraServiceIds.length > 0) {
+    const foundExtras = await client.extraService.findMany({
+      where: { serviceId: { in: dbExtraServiceIds } },
+    });
+    const byServiceId = new Map(foundExtras.map((ex) => [ex.serviceId, ex]));
+
+    const missingExtras = uniqueExtraSlugs.filter(
+      (slug) => !byServiceId.has(EXTRA_TO_PRISMA[slug])
+    );
+    if (missingExtras.length > 0) {
+      throw new ValidationError(
+        `Requested extra service(s) not found: ${missingExtras.join(', ')}`
+      );
+    }
+
+    const inactiveExtras = uniqueExtraSlugs.filter(
+      (slug) => byServiceId.get(EXTRA_TO_PRISMA[slug])?.isActive !== true
+    );
+    if (inactiveExtras.length > 0) {
+      throw new ValidationError(
+        `Requested extra service(s) are currently inactive: ${inactiveExtras.join(', ')}`
+      );
+    }
+
+    dbExtras = uniqueExtraSlugs.map((slug) => byServiceId.get(EXTRA_TO_PRISMA[slug])!);
+  }
+
+  const extrasTotal = dbExtras.reduce((sum, ex) => sum + ex.price, 0);
+
+  const breakdown = calculatePricingFromRates({
+    packagePrice: dbPkgPrice,
+    extrasTotal,
     occasion: resolvedOccasion,
-    carType: input.carType,
-    packageTier: resolvedTier,
-    extras: input.extras,
     distanceKm: input.distanceKm,
     bookingDate: input.bookingDate,
     preferredTime: resolvedSlot.preferredTime,
+    now,
   });
 
-  const dbExtraIds = [...new Set(input.extras)].map((e) => EXTRA_TO_PRISMA[e]);
-  const dbExtras =
-    dbExtraIds.length > 0
-      ? await prisma.extraService.findMany({
-          where: { serviceId: { in: dbExtraIds }, isActive: true },
-        })
-      : [];
-
-  const dbPkgPrice = dbPackage?.prices[0]?.price;
-  const packagePrice = dbPkgPrice ?? baseBreakdown.packagePrice;
-
-  const extrasTotal =
-    dbExtras.length === dbExtraIds.length && dbExtras.length > 0
-      ? dbExtras.reduce((sum, ex) => sum + ex.price, 0)
-      : baseBreakdown.extrasTotal;
-
-  if (
-    packagePrice === baseBreakdown.packagePrice &&
-    extrasTotal === baseBreakdown.extrasTotal
-  ) {
-    return {
-      breakdown: baseBreakdown,
-      packageId: dbPackage?.id ?? null,
-      dbExtras,
-      occasion: resolvedOccasion,
-      packageTier: resolvedTier,
-      preferredTime: resolvedSlot.preferredTime,
-      slotId: resolvedSlot.slotId,
-    };
-  }
-
-  // Recompute totals with DB price overrides
-  const subtotal = packagePrice + extrasTotal + baseBreakdown.travelCharge;
-  const surcharges = baseBreakdown.surcharges.map((s) => ({
-    ...s,
-    amount: Math.round(subtotal * s.rate),
-  }));
-  const surchargeTotal = surcharges.reduce((sum, s) => sum + s.amount, 0);
-  const total = subtotal + surchargeTotal;
-  const advance = Math.round(total * 0.3);
-  const balance = total - advance;
-
   return {
-    breakdown: {
-      packagePrice,
-      extrasTotal,
-      travelCharge: baseBreakdown.travelCharge,
-      billableKm: baseBreakdown.billableKm,
-      subtotal,
-      surcharges,
-      surchargeTotal,
-      total,
-      advance,
-      balance,
-    },
-    packageId: dbPackage?.id ?? null,
+    breakdown,
+    packageId: dbPackage.id,
     dbExtras,
     occasion: resolvedOccasion,
     packageTier: resolvedTier,
     preferredTime: resolvedSlot.preferredTime,
     slotId: resolvedSlot.slotId,
   };
+}
+
+export async function calculateServerQuote(input: QuoteBookingInput, now: Date = new Date()) {
+  return resolveAuthoritativeQuoteTx(prisma, input, now);
 }
 
 async function generateUniqueBookingNumber(tx: Prisma.TransactionClient): Promise<string> {
@@ -236,27 +266,11 @@ async function generateUniqueBookingNumber(tx: Prisma.TransactionClient): Promis
   throw new BookingError('Unable to allocate unique booking number, please retry');
 }
 
-export async function createBooking(customerId: string, input: CreateBookingInput) {
-  const quote = await calculateServerQuote({
-    packageId: input.packageId,
-    occasion: input.occasion,
-    carType: input.carType,
-    packageTier: input.packageTier,
-    extras: input.extras,
-    distanceKm: input.distanceKm,
-    bookingDate: input.bookingDate,
-    slotId: input.slotId,
-    preferredTime: input.preferredTime,
-  });
-
-  assertFutureSlot(input.bookingDate, quote.preferredTime);
-
-  if (!quote.packageId) {
-    throw new ValidationError(
-      'Selected decoration package is not seeded/available in the database'
-    );
-  }
-
+export async function createBooking(
+  customerId: string,
+  input: CreateBookingInput,
+  idempotencyKey?: string
+) {
   const customer = await prisma.user.findUnique({
     where: { id: customerId },
     select: { id: true, fullName: true },
@@ -265,105 +279,255 @@ export async function createBooking(customerId: string, input: CreateBookingInpu
     throw new NotFoundError('Customer');
   }
 
-  const booking = await prisma.$transaction(async (tx) => {
-    const slot = await reserveAvailabilitySlotTx(
-      tx,
-      input.bookingDate,
-      quote.preferredTime,
-      quote.slotId
-    );
+  const now = new Date();
+  const requestHash = idempotencyKey ? computeBookingRequestHash(input) : null;
 
-    const bookingNumber = await generateUniqueBookingNumber(tx);
-    const bookingDateUtc = new Date(`${input.bookingDate}T00:00:00.000Z`);
+  let txResult: {
+    booking: Awaited<ReturnType<typeof prisma.booking.create>>;
+    replayed: boolean;
+    occasion: OccasionType;
+    preferredTime: string;
+  } | null = null;
 
-    const created = await tx.booking.create({
-      data: {
-        bookingNumber,
-        customerId,
-        occasion: OCCASION_TO_PRISMA[quote.occasion],
-        carType: CAR_TYPE_TO_PRISMA[input.carType],
-        carColor: input.carColor ?? null,
-        packageId: quote.packageId!,
-        bookingDate: bookingDateUtc,
-        bookingTime: quote.preferredTime,
-        fullAddress: input.fullAddress.trim(),
-        landmark: input.landmark?.trim() ?? null,
-        distanceKm: input.distanceKm,
-        bannerMessage: input.bannerMessage?.trim() ?? null,
-        customizationData: {
-          ...(input.customizationData ?? {}),
-          pricingBreakdown: pricingToJson(quote.breakdown),
-        } as Prisma.InputJsonValue,
-        subtotal: quote.breakdown.subtotal,
-        travelCharge: quote.breakdown.travelCharge,
-        surchargeTotal: quote.breakdown.surchargeTotal,
-        totalAmount: quote.breakdown.total,
-        advanceAmount: quote.breakdown.advance,
-        balanceAmount: quote.breakdown.balance,
-        bookingStatus: 'PENDING',
-        paymentStatus: input.upiTransactionId ? 'ADVANCE_PENDING' : 'UNPAID',
-        availabilitySlotId: slot.id,
-        items: {
-          create: quote.dbExtras.map((extra) => ({
-            extraServiceId: extra.id,
-            quantity: 1,
-            unitPrice: extra.price,
-            totalPrice: extra.price,
-          })),
-        },
-        ...(input.upiTransactionId
-          ? {
-              payments: {
-                create: {
-                  amount: quote.breakdown.advance,
-                  paymentMethod: 'UPI',
-                  transactionId: input.upiTransactionId.trim(),
-                  status: 'ADVANCE_PENDING',
+  for (let attempt = 1; attempt <= MAX_BOOKING_TX_ATTEMPTS; attempt += 1) {
+    try {
+      txResult = await prisma.$transaction(async (tx) => {
+        let idempotencyRowId: string | null = null;
+
+        if (idempotencyKey && requestHash) {
+          // Purge expired idempotency record for this user & key (Prisma ORM handles UTC TIMESTAMP(3) cleanly)
+          await tx.bookingIdempotency.deleteMany({
+            where: {
+              userId: customerId,
+              key: idempotencyKey,
+              expiresAt: { lte: now },
+            },
+          });
+
+          const candidateIdemId = generateIdempotencyCuid();
+          const expiresAt = new Date(now.getTime() + IDEMPOTENCY_TTL_MS);
+
+          const inserted = await tx.$queryRaw<Array<{ id: string }>>`
+            INSERT INTO "BookingIdempotency" (
+              "id",
+              "userId",
+              "key",
+              "requestHash",
+              "expiresAt",
+              "createdAt",
+              "updatedAt"
+            )
+            VALUES (
+              ${candidateIdemId},
+              ${customerId},
+              ${idempotencyKey},
+              ${requestHash},
+              (${expiresAt} AT TIME ZONE 'UTC'),
+              (${now} AT TIME ZONE 'UTC'),
+              (${now} AT TIME ZONE 'UTC')
+            )
+            ON CONFLICT ("userId", "key") DO NOTHING
+            RETURNING "id";
+          `;
+
+          if (inserted.length === 0) {
+            const existingIdem = await tx.bookingIdempotency.findUnique({
+              where: {
+                userId_key: {
+                  userId: customerId,
+                  key: idempotencyKey,
                 },
               },
+              include: {
+                booking: {
+                  include: {
+                    package: true,
+                    items: { include: { extraService: true } },
+                    payments: true,
+                  },
+                },
+              },
+            });
+
+            if (!existingIdem) {
+              throw new ConflictError(
+                'Idempotency key state changed concurrently; please retry'
+              );
             }
-          : {}),
-      },
-      include: {
-        package: true,
-        items: { include: { extraService: true } },
-        payments: true,
-      },
-    });
 
-    return created;
-  });
+            if (existingIdem.requestHash !== requestHash) {
+              throw new ConflictError(
+                'Idempotency-Key has already been used with a different booking payload'
+              );
+            }
 
-  // Persistent + real-time notifications (non-blocking if socket not mounted in tests)
-  await createNotification({
-    userId: customerId,
-    title: `Booking Submitted (${booking.bookingNumber})`,
-    message: `Your ${quote.occasion} booking for ${input.bookingDate} at ${quote.preferredTime} has been submitted. Total: ₹${booking.totalAmount} (30% advance: ₹${booking.advanceAmount}).`,
-    type: 'BOOKING_SUBMITTED',
-    audience: 'CUSTOMER',
-    relatedBookingId: booking.id,
-    dedupeKey: `CUSTOMER:BOOKING_SUBMITTED:${booking.id}`,
-  });
+            if (!existingIdem.bookingId || !existingIdem.booking) {
+              throw new AppError(
+                'Idempotency integrity error: committed key has no associated booking',
+                500,
+                'IDEMPOTENCY_INTEGRITY_ERROR'
+              );
+            }
 
-  await notifyAllAdmins({
-    title: `New Booking: ${booking.bookingNumber}`,
-    message: `${customer.fullName} requested ${quote.occasion} (${input.carType}) on ${input.bookingDate} at ${quote.preferredTime}.`,
-    type: 'NEW_BOOKING',
-    relatedBookingId: booking.id,
-    dedupeKeyPrefix: `ADMIN:NEW_BOOKING:${booking.id}`,
-  });
+            return {
+              booking: existingIdem.booking,
+              replayed: true,
+              occasion: PRISMA_TO_OCCASION[existingIdem.booking.occasion],
+              preferredTime: existingIdem.booking.bookingTime,
+            };
+          }
 
-  if (input.upiTransactionId) {
-    await notifyAllAdmins({
-      title: `Advance UTR Reported (${booking.bookingNumber})`,
-      message: `Customer reported UPI UTR ${input.upiTransactionId} for ₹${booking.advanceAmount}. Awaiting staff verification.`,
-      type: 'ADVANCE_REPORTED',
-      relatedBookingId: booking.id,
-      dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${booking.id}`,
-    });
+          idempotencyRowId = inserted[0].id;
+        }
+
+        // Authoritative database-backed pricing resolved atomically inside the transaction
+        const quote = await resolveAuthoritativeQuoteTx(
+          tx,
+          {
+            packageId: input.packageId,
+            occasion: input.occasion,
+            carType: input.carType,
+            packageTier: input.packageTier,
+            extras: input.extras,
+            distanceKm: input.distanceKm,
+            bookingDate: input.bookingDate,
+            slotId: input.slotId,
+            preferredTime: input.preferredTime,
+          },
+          now
+        );
+
+        assertFutureSlot(input.bookingDate, quote.preferredTime, now);
+
+        const slot = await reserveAvailabilitySlotTx(
+          tx,
+          input.bookingDate,
+          quote.preferredTime,
+          quote.slotId
+        );
+
+        const bookingNumber = await generateUniqueBookingNumber(tx);
+        const bookingDateUtc = new Date(`${input.bookingDate}T00:00:00.000Z`);
+
+        const created = await tx.booking.create({
+          data: {
+            bookingNumber,
+            customerId,
+            occasion: OCCASION_TO_PRISMA[quote.occasion],
+            carType: CAR_TYPE_TO_PRISMA[input.carType],
+            carColor: input.carColor ?? null,
+            packageId: quote.packageId,
+            bookingDate: bookingDateUtc,
+            bookingTime: quote.preferredTime,
+            fullAddress: input.fullAddress.trim(),
+            landmark: input.landmark?.trim() ?? null,
+            distanceKm: input.distanceKm,
+            bannerMessage: input.bannerMessage?.trim() ?? null,
+            customizationData: {
+              ...(input.customizationData ?? {}),
+              pricingBreakdown: pricingToJson(quote.breakdown),
+            } as Prisma.InputJsonValue,
+            subtotal: quote.breakdown.subtotal,
+            travelCharge: quote.breakdown.travelCharge,
+            surchargeTotal: quote.breakdown.surchargeTotal,
+            totalAmount: quote.breakdown.total,
+            advanceAmount: quote.breakdown.advance,
+            balanceAmount: quote.breakdown.balance,
+            bookingStatus: 'PENDING',
+            paymentStatus: input.upiTransactionId ? 'ADVANCE_PENDING' : 'UNPAID',
+            availabilitySlotId: slot.id,
+            items: {
+              create: quote.dbExtras.map((extra) => ({
+                extraServiceId: extra.id,
+                quantity: 1,
+                unitPrice: extra.price,
+                totalPrice: extra.price,
+              })),
+            },
+            ...(input.upiTransactionId
+              ? {
+                  payments: {
+                    create: {
+                      amount: quote.breakdown.advance,
+                      paymentMethod: 'UPI',
+                      transactionId: input.upiTransactionId.trim(),
+                      status: 'ADVANCE_PENDING',
+                    },
+                  },
+                }
+              : {}),
+          },
+          include: {
+            package: true,
+            items: { include: { extraService: true } },
+            payments: true,
+          },
+        });
+
+        if (idempotencyRowId) {
+          await tx.bookingIdempotency.update({
+            where: { id: idempotencyRowId },
+            data: { bookingId: created.id },
+          });
+        }
+
+        return {
+          booking: created,
+          replayed: false,
+          occasion: quote.occasion,
+          preferredTime: quote.preferredTime,
+        };
+      });
+      break;
+    } catch (err) {
+      if (
+        isBookingNumberUniqueConstraintError(err) &&
+        attempt < MAX_BOOKING_TX_ATTEMPTS
+      ) {
+        continue;
+      }
+      throw err;
+    }
   }
 
-  return booking;
+  if (!txResult) {
+    throw new BookingError('Unable to allocate unique booking number, please retry');
+  }
+
+  const { booking, replayed, occasion, preferredTime } = txResult;
+
+  if (!replayed) {
+    // Persistent + real-time notifications (non-blocking if socket not mounted in tests)
+    await createNotification({
+      userId: customerId,
+      title: `Booking Submitted (${booking.bookingNumber})`,
+      message: `Your ${occasion} booking for ${input.bookingDate} at ${preferredTime} has been submitted. Total: ₹${booking.totalAmount} (30% advance: ₹${booking.advanceAmount}).`,
+      type: 'BOOKING_SUBMITTED',
+      audience: 'CUSTOMER',
+      relatedBookingId: booking.id,
+      dedupeKey: `CUSTOMER:BOOKING_SUBMITTED:${booking.id}`,
+    });
+
+    await notifyAllAdmins({
+      title: `New Booking: ${booking.bookingNumber}`,
+      message: `${customer.fullName} requested ${occasion} (${input.carType}) on ${input.bookingDate} at ${preferredTime}.`,
+      type: 'NEW_BOOKING',
+      relatedBookingId: booking.id,
+      dedupeKeyPrefix: `ADMIN:NEW_BOOKING:${booking.id}`,
+    });
+
+    if (input.upiTransactionId) {
+      await notifyAllAdmins({
+        title: `Advance UTR Reported (${booking.bookingNumber})`,
+        message: `Customer reported UPI UTR ${input.upiTransactionId} for ₹${booking.advanceAmount}. Awaiting staff verification.`,
+        type: 'ADVANCE_REPORTED',
+        relatedBookingId: booking.id,
+        dedupeKeyPrefix: `ADMIN:ADVANCE_REPORTED:${booking.id}`,
+      });
+    }
+  }
+
+  return { booking, replayed };
 }
 
 export async function getCustomerBookings(customerId: string, query: GetBookingsQuery) {
@@ -517,6 +681,7 @@ export async function requestBookingReschedule(
   input: RescheduleBookingInput
 ) {
   const resolvedSlot = await resolveSlotAndPreferredTime(
+    prisma,
     input.newBookingDate,
     input.newPreferredTime,
     input.slotId

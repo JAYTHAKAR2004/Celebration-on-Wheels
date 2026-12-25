@@ -109,11 +109,12 @@ model User {
   createdAt                   DateTime  @default(now())
   updatedAt                   DateTime  @updatedAt
 
-  addresses     UserAddress[]
-  bookings      Booking[]
-  notifications Notification[]
-  reviews       Review[]
-  refreshTokens RefreshToken[]
+  addresses            UserAddress[]
+  bookings             Booking[]
+  bookingIdempotencies BookingIdempotency[]
+  notifications        Notification[]
+  reviews              Review[]
+  refreshTokens        RefreshToken[]
 
   @@index([email])
   @@index([phone])
@@ -228,12 +229,13 @@ model Booking {
   createdAt       DateTime      @default(now())
   updatedAt       DateTime      @updatedAt
 
-  items           BookingItem[]
-  payments        Payment[]
-  notifications   Notification[]
-  reviews         Review[]
-  availabilitySlot AvailabilitySlot? @relation(fields: [availabilitySlotId], references: [id], onDelete: SetNull)
+  items              BookingItem[]
+  payments           Payment[]
+  notifications      Notification[]
+  reviews            Review[]
+  availabilitySlot   AvailabilitySlot?   @relation(fields: [availabilitySlotId], references: [id], onDelete: SetNull)
   availabilitySlotId String?
+  idempotencyRecord  BookingIdempotency?
 
   @@index([customerId])
   @@index([bookingNumber])
@@ -396,4 +398,20 @@ model AuditLog {
   @@index([entityType, entityId])
   @@index([action])
   @@index([createdAt])
+}
+
+model BookingIdempotency {
+  id          String   @id @default(cuid())
+  userId      String
+  user        User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  key         String
+  requestHash String
+  bookingId   String?  @unique
+  booking     Booking? @relation(fields: [bookingId], references: [id], onDelete: Cascade)
+  expiresAt   DateTime
+  createdAt   DateTime @default(now())
+  updatedAt   DateTime @updatedAt
+
+  @@unique([userId, key])
+  @@index([expiresAt])
 }
