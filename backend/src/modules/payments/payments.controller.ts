@@ -1,4 +1,5 @@
 import type { NextFunction, Request, Response } from 'express';
+import { PaymentError } from '../../utils/errors';
 import { successResponse } from '../../utils/response';
 import * as paymentsService from './payments.service';
 
@@ -40,9 +41,12 @@ export async function webhookController(
   next: NextFunction
 ): Promise<void> {
   try {
-    const rawBody =
-      (req as Request & { rawBody?: Buffer }).rawBody ??
-      JSON.stringify(req.body);
+    const rawBody = (req as Request & { rawBody?: Buffer }).rawBody;
+    if (!Buffer.isBuffer(rawBody) || rawBody.length === 0) {
+      throw new PaymentError(
+        'Missing raw request body for webhook signature verification'
+      );
+    }
     const signature = req.headers['x-razorpay-signature'] as string | undefined;
     const eventId = req.headers['x-razorpay-event-id'] as string | undefined;
 

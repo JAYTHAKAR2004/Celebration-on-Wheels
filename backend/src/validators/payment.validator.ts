@@ -56,25 +56,56 @@ export const getPaymentsSchema = z.object({
   }),
 });
 
-export const paymentWebhookSchema = z.object({
-  body: z.object({
-    event: z.string(),
-    payload: z.object({
-      payment: z.object({
-        entity: z.object({
-          id: z.string(),
-          order_id: z.string(),
-          amount: z.number(),
-          currency: z.string(),
-          status: z.string(),
-          method: z.string().optional(),
-          email: z.string().optional(),
-          contact: z.string().optional(),
-          utr: z.string().optional(),
-        }),
-      }),
+const paymentWebhookEntitySchema = z.object({
+  id: z.string().min(1),
+  order_id: z.string().min(1),
+  amount: z.number(),
+  currency: z.string().min(1),
+  status: z.string().min(1),
+  method: z.string().optional(),
+  email: z.string().optional(),
+  contact: z.string().optional(),
+  utr: z.string().optional(),
+});
+
+const refundWebhookEntitySchema = z.object({
+  id: z.string().min(1),
+  payment_id: z.string().min(1),
+  amount: z.number(),
+  currency: z.string().min(1),
+  status: z.string().min(1),
+  receipt: z.string().nullable().optional(),
+  notes: z.record(z.unknown()).optional(),
+});
+
+const paymentEventWebhookBodySchema = z.object({
+  event: z.enum(['payment.captured', 'payment.failed']),
+  payload: z.object({
+    payment: z.object({
+      entity: paymentWebhookEntitySchema,
     }),
   }),
+});
+
+const refundEventWebhookBodySchema = z.object({
+  event: z.enum(['refund.created', 'refund.processed', 'refund.failed']),
+  payload: z.object({
+    refund: z.object({
+      entity: refundWebhookEntitySchema,
+    }),
+    payment: z
+      .object({
+        entity: paymentWebhookEntitySchema,
+      })
+      .optional(),
+  }),
+});
+
+export const paymentWebhookSchema = z.object({
+  body: z.discriminatedUnion('event', [
+    paymentEventWebhookBodySchema,
+    refundEventWebhookBodySchema,
+  ]),
 });
 
 export type CreatePaymentOrderInput = z.infer<typeof createPaymentOrderSchema>['body'];

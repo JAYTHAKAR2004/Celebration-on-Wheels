@@ -67,7 +67,27 @@ const mockPrisma: any = {
       }
       return [];
     }
+    if (sql.includes('INSERT INTO "PaymentWebhookEvent"')) {
+      const [id, eventId, eventType, payloadJson] = values;
+      const exists = db.webhookEvents.some((e) => e.eventId === eventId);
+      if (!exists) {
+        db.webhookEvents.push({
+          id,
+          eventId,
+          eventType,
+          payload: typeof payloadJson === 'string' ? JSON.parse(payloadJson) : payloadJson,
+          processedAt: new Date(),
+        });
+        return [{ id }];
+      }
+      return [];
+    }
     if (sql.includes('FROM "Payment"') && sql.includes('FOR UPDATE')) {
+      if (sql.includes('"bookingId" =')) {
+        const [paymentId, bookingId] = values;
+        const p = db.payments.find((x) => x.id === paymentId && x.bookingId === bookingId);
+        return p ? [p] : [];
+      }
       const [paymentId] = values;
       const p = db.payments.find((x) => x.id === paymentId);
       return p ? [p] : [];
