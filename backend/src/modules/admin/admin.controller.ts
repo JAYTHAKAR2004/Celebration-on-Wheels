@@ -7,6 +7,7 @@ import type {
   AdminReviewsQuery,
 } from '../../validators/admin.validator';
 import type { GetUsersQuery } from '../../validators/user.validator';
+import { parseOptionalIdempotencyKey } from '../../services/refund-ledger.service';
 import * as adminService from './admin.service';
 
 function getAuditMeta(req: Request) {
@@ -101,11 +102,18 @@ export async function refundPaymentController(
   next: NextFunction
 ): Promise<void> {
   try {
-    const payment = await adminService.recordRefund(
+    const idempotencyKey = parseOptionalIdempotencyKey(
+      req.headers['idempotency-key']
+    );
+    const { replayed, ...payment } = await adminService.recordRefund(
       req.params.id,
       req.body,
-      getAuditMeta(req)
+      getAuditMeta(req),
+      idempotencyKey
     );
+    if (replayed) {
+      res.setHeader('Idempotency-Replayed', 'true');
+    }
     res.status(200).json(successResponse({ payment }));
   } catch (err) {
     next(err);
