@@ -1,5 +1,11 @@
 import 'dotenv/config';
-import { PrismaClient, type CarType, type OccasionType, type PackageTier, type ExtraServiceId } from '@prisma/client';
+import {
+  PrismaClient,
+  type CarType,
+  type ExtraServiceId,
+  type OccasionType,
+  type PackageTier,
+} from '@prisma/client';
 import bcrypt from 'bcryptjs';
 import {
   EXTRA_SERVICE_DESCRIPTIONS,
@@ -16,19 +22,16 @@ import {
   OCCASION_TO_PRISMA,
   TIER_TO_PRISMA,
 } from '../src/utils/mappers';
+import { validatePasswordStrength } from '../src/utils/password';
 
 const prisma = new PrismaClient();
 
-const DEFAULT_TIME_SLOTS = [
-  { startTime: '09:00', endTime: '12:00', maxBookings: 3 },
-  { startTime: '12:00', endTime: '15:00', maxBookings: 3 },
-  { startTime: '15:00', endTime: '18:00', maxBookings: 3 },
-  { startTime: '18:00', endTime: '21:00', maxBookings: 3 },
-  { startTime: '21:00', endTime: '23:59', maxBookings: 2 },
-];
+const INDIAN_MOBILE_REGEX = /^[6-9]\d{9}$/;
+const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
+const ADMIN_BCRYPT_ROUNDS = 12;
 
 export async function runSeed(client: PrismaClient = prisma): Promise<void> {
-  // 1. Seed DecorationPackages + PackagePrices
+  // 1. Seed DecorationPackages + PackagePrices (insert-only: update: {} protects live admin edits)
   const occasions = ['birthday', 'anniversary', 'wedding', 'new-baby'] as const;
   const tiers = ['tier1', 'tier2', 'tier3'] as const;
   const carTypes = ['sedan', 'suv', 'tata-tiago', 'wagonr', 'suzuki-celerio-gl'] as const;
@@ -46,14 +49,7 @@ export async function runSeed(client: PrismaClient = prisma): Promise<void> {
             tier: prismaTier,
           },
         },
-        update: {
-          name: PACKAGE_TIER_NAMES[occ][tier],
-          subtitle: PACKAGE_TIER_SUBTITLES[occ][tier],
-          inclusions: PACKAGE_INCLUSIONS[occ][tier],
-          isRecommended: tier === 'tier2',
-          isActive: true,
-          sortOrder,
-        },
+        update: {},
         create: {
           occasion: prismaOcc,
           tier: prismaTier,
@@ -77,7 +73,7 @@ export async function runSeed(client: PrismaClient = prisma): Promise<void> {
               carType: prismaCar,
             },
           },
-          update: { price },
+          update: {},
           create: {
             packageId: pkg.id,
             carType: prismaCar,
@@ -88,20 +84,14 @@ export async function runSeed(client: PrismaClient = prisma): Promise<void> {
     }
   }
 
-  // 2. Seed ExtraServices
+  // 2. Seed ExtraServices (insert-only: update: {} protects live admin edits)
   const extraIds = Object.keys(EXTRA_SERVICE_PRICES) as Array<keyof typeof EXTRA_TO_PRISMA>;
   for (let i = 0; i < extraIds.length; i += 1) {
     const slug = extraIds[i];
     const serviceId: ExtraServiceId = EXTRA_TO_PRISMA[slug];
     await client.extraService.upsert({
       where: { serviceId },
-      update: {
-        name: EXTRA_SERVICE_NAMES[slug],
-        description: EXTRA_SERVICE_DESCRIPTIONS[slug],
-        price: EXTRA_SERVICE_PRICES[slug],
-        isActive: true,
-        sortOrder: i + 1,
-      },
+      update: {},
       create: {
         serviceId,
         name: EXTRA_SERVICE_NAMES[slug],
@@ -113,56 +103,80 @@ export async function runSeed(client: PrismaClient = prisma): Promise<void> {
     });
   }
 
-  // 3. Seed AvailabilitySlots for next 14 days
-  const today = new Date();
-  today.setHours(0, 0, 0, 0);
-  for (let dayOffset = 0; dayOffset < 14; dayOffset += 1) {
-    const slotDate = new Date(today);
-    slotDate.setDate(today.getDate() + dayOffset);
+  // Note: AvailabilitySlots are intentionally NOT pre-seeded.
+  // availability.service.ts lazily creates slots on demand for all OPERATING_SLOTS
+  // (including 00:00-06:00) using authoritative IST date handling, without touching
+  // existing availability records.
 
-    for (const slot of DEFAULT_TIME_SLOTS) {
-      await client.availabilitySlot.upsert({
-        where: {
-          date_startTime_endTime: {
-            date: slotDate,
-            startTime: slot.startTime,
-            endTime: slot.endTime,
-          },
-        },
-        update: {},
-        create: {
-          date: slotDate,
-          startTime: slot.startTime,
-          endTime: slot.endTime,
-          maxBookings: slot.maxBookings,
-          currentBookings: 0,
-          isActive: true,
-          isBlackout: false,
-        },
-      });
-    }
-  }
+  // 3. Optional initial Admin user when configured via environment
+  const adminEmail = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase() ?? '';
+  const adminPassword = process.env.SEED_ADMIN_PASSWORD?.trim() ?? '';
+  const adminPhone = process.env.SEED_ADMIN_PHONE?.trim() ?? '';
 
-  // 4. Optional initial Admin user when configured via environment
-  const adminEmail = process.env.SEED_ADMIN_EMAIL?.trim().toLowerCase();
-  const adminPassword = process.env.SEED_ADMIN_PASSWORD?.trim();
-  if (adminEmail && adminPassword) {
-    const existingAdmin = await client.user.findUnique({ where: { email: adminEmail } });
-    if (!existingAdmin) {
-      const passwordHash = await bcrypt.hash(adminPassword, 12);
-      await client.user.create({
-        data: {
-          fullName: 'Celebration on Wheels Admin',
-          email: adminEmail,
-          phone: '9316138553',
-          passwordHash,
-          role: 'ADMIN',
-          isVerified: true,
-          isActive: true,
-        },
-      });
-      console.log(`✅ Seeded initial ADMIN account: ${adminEmail}`);
+  const hasAnyAdminVar = Boolean(adminEmail || adminPassword || adminPhone);
+  if (hasAnyAdminVar) {
+    if (!adminEmail || !adminPassword || !adminPhone) {
+      throw new Error(
+        'Incomplete admin seed configuration: SEED_ADMIN_EMAIL, SEED_ADMIN_PASSWORD, and SEED_ADMIN_PHONE must all be provided together.'
+      );
     }
+
+    if (!EMAIL_REGEX.test(adminEmail)) {
+      throw new Error('Invalid SEED_ADMIN_EMAIL format.');
+    }
+
+    if (!INDIAN_MOBILE_REGEX.test(adminPhone)) {
+      throw new Error(
+        'Invalid SEED_ADMIN_PHONE: must be a valid 10-digit Indian mobile number starting with 6-9.'
+      );
+    }
+
+    const passwordCheck = validatePasswordStrength(adminPassword);
+    if (!passwordCheck.valid) {
+      throw new Error(
+        `SEED_ADMIN_PASSWORD does not meet password strength requirements: ${passwordCheck.errors.join('; ')}`
+      );
+    }
+
+    const [existingByEmail, existingByPhone] = await Promise.all([
+      client.user.findUnique({ where: { email: adminEmail } }),
+      client.user.findUnique({ where: { phone: adminPhone } }),
+    ]);
+
+    if (existingByEmail) {
+      if (existingByPhone && existingByPhone.id !== existingByEmail.id) {
+        throw new Error(
+          'Admin seed conflict: SEED_ADMIN_PHONE already belongs to a different user account.'
+        );
+      }
+      if (existingByEmail.role !== 'ADMIN') {
+        throw new Error(
+          'Admin seed conflict: SEED_ADMIN_EMAIL already belongs to a non-ADMIN account.'
+        );
+      }
+      // Existing ADMIN found — never overwrite password or account data
+      return;
+    }
+
+    if (existingByPhone) {
+      throw new Error(
+        'Admin seed conflict: SEED_ADMIN_PHONE already belongs to an existing user account.'
+      );
+    }
+
+    const passwordHash = await bcrypt.hash(adminPassword, ADMIN_BCRYPT_ROUNDS);
+    await client.user.create({
+      data: {
+        fullName: 'Celebration on Wheels Admin',
+        email: adminEmail,
+        phone: adminPhone,
+        passwordHash,
+        role: 'ADMIN',
+        isVerified: true,
+        isActive: true,
+      },
+    });
+    console.log(`✅ Seeded initial ADMIN account: ${adminEmail}`);
   }
 }
 
