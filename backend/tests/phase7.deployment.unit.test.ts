@@ -1,5 +1,6 @@
 import request from 'supertest';
 import { createApp } from '../src/app';
+import * as databaseConfig from '../src/config/database';
 import {
   getCorsOrigins,
   getSocketCorsOrigins,
@@ -283,6 +284,56 @@ describe('Phase 7.0 — Render Deployment Configuration (Unit)', () => {
       } finally {
         errorSpy.mockRestore();
         jest.useRealTimers();
+      }
+    });
+  });
+
+  describe('Render Health-Check Rate-Limit Exemption', () => {
+    it('exempts GET and HEAD /api/v1/health without consuming quota while rate-limiting regular API routes and non-GET health requests', async () => {
+      const dbHealthSpy = jest
+        .spyOn(databaseConfig, 'checkDatabaseHealth')
+        .mockResolvedValue(true);
+
+      try {
+        process.env.NODE_ENV = 'production';
+        process.env.RATE_LIMIT_MAX_REQUESTS = '3';
+        process.env.RATE_LIMIT_WINDOW_MS = '900000';
+        resetEnvConfigCache();
+
+        const app = createApp();
+
+        // 6 consecutive GET /api/v1/health probes must never be rate-limited
+        for (let i = 0; i < 6; i += 1) {
+          const res = await request(app).get('/api/v1/health');
+          expect(res.status).toBe(200);
+          expect(res.body.data.status).toBe('ok');
+        }
+
+        // HEAD /api/v1/health must also be exempt
+        const headRes = await request(app).head('/api/v1/health');
+        expect(headRes.status).toBe(200);
+
+        // Previous health checks must NOT have consumed any of the 3-request API quota
+        for (let i = 0; i < 3; i += 1) {
+          const res = await request(app).get('/api/v1/rate-limit-probe');
+          expect(res.status).toBe(404);
+        }
+
+        // 4th regular API request must be rate-limited with 429
+        const blockedApiRes = await request(app).get('/api/v1/rate-limit-probe');
+        expect(blockedApiRes.status).toBe(429);
+        expect(blockedApiRes.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+
+        // Non-GET/HEAD method on /api/v1/health must NOT be exempt
+        const blockedPostHealth = await request(app).post('/api/v1/health');
+        expect(blockedPostHealth.status).toBe(429);
+        expect(blockedPostHealth.body.error.code).toBe('RATE_LIMIT_EXCEEDED');
+
+        // Even after API quota is exhausted, GET /api/v1/health remains exempt
+        const postExhaustionHealth = await request(app).get('/api/v1/health');
+        expect(postExhaustionHealth.status).toBe(200);
+      } finally {
+        dbHealthSpy.mockRestore();
       }
     });
   });

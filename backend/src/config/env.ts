@@ -56,6 +56,10 @@ const envSchema = z.object({
   ADMIN_PASSCODE: z.string().default('COW2026'),
   SEED_ADMIN_EMAIL: z.string().email().optional(),
   SEED_ADMIN_PASSWORD: z.string().optional(),
+  SEED_ADMIN_PHONE: z
+    .string()
+    .regex(/^[6-9]\d{9}$/, 'SEED_ADMIN_PHONE must be a valid 10-digit Indian mobile number')
+    .optional(),
 
   // Rate Limiting
   RATE_LIMIT_WINDOW_MS: z.coerce.number().default(900000),
