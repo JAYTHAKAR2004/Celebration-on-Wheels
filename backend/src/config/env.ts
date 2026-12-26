@@ -62,8 +62,8 @@ const envSchema = z.object({
   RATE_LIMIT_MAX_REQUESTS: z.coerce.number().default(100),
   AUTH_RATE_LIMIT_MAX: z.coerce.number().default(20),
 
-  // Socket.IO
-  SOCKET_CORS_ORIGIN: z.string().default('http://localhost:5173'),
+  // Socket.IO (comma-separated allowed origins; falls back to FRONTEND_URL when omitted)
+  SOCKET_CORS_ORIGIN: z.string().optional(),
 
   // File Upload
   MAX_FILE_SIZE: z.coerce.number().default(5242880),
@@ -98,9 +98,32 @@ export function validateEnv(): void {
   }
 }
 
+function parseOriginList(raw: string | undefined): string[] {
+  if (!raw) return [];
+  const normalized = raw
+    .split(',')
+    .map((s) => s.trim().replace(/\/+$/, ''))
+    .filter((s) => s.length > 0 && s !== '*');
+  return Array.from(new Set(normalized));
+}
+
 export function getCorsOrigins(): string[] {
   const config = getEnvConfig();
-  return config.FRONTEND_URL.split(',')
-    .map((s) => s.trim())
-    .filter(Boolean);
+  return parseOriginList(config.FRONTEND_URL);
+}
+
+export function getSocketCorsOrigins(): string[] {
+  const config = getEnvConfig();
+  const explicit = parseOriginList(config.SOCKET_CORS_ORIGIN);
+  return explicit.length > 0 ? explicit : getCorsOrigins();
+}
+
+export function isOriginAllowed(
+  origin: string | undefined,
+  allowedOrigins: string[]
+): boolean {
+  // Allow non-browser / server-to-server requests (e.g., Razorpay webhooks, health checks)
+  if (!origin) return true;
+  const normalized = origin.trim().replace(/\/+$/, '');
+  return allowedOrigins.includes(normalized);
 }

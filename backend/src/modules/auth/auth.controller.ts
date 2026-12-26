@@ -5,25 +5,29 @@ import * as authService from './auth.service';
 
 const REFRESH_COOKIE_NAME = 'refreshToken';
 
-function setRefreshCookie(res: Response, token: string): void {
+function getRefreshCookieBaseOptions() {
   const config = getEnvConfig();
-  res.cookie(REFRESH_COOKIE_NAME, token, {
+  const isProduction = config.NODE_ENV === 'production';
+  return {
     httpOnly: true,
-    secure: config.NODE_ENV === 'production',
-    sameSite: 'lax',
+    secure: isProduction,
+    // Cross-site Vercel frontend <-> Render backend requires SameSite=None + Secure over HTTPS.
+    // Note: browsers with strict third-party cookie blocking may still block cross-site cookies;
+    // SameSite=None alone does not guarantee universal third-party cookie delivery.
+    sameSite: (isProduction ? 'none' : 'lax') as 'none' | 'lax',
     path: `${config.API_PREFIX}/${config.API_VERSION}/auth`,
+  };
+}
+
+function setRefreshCookie(res: Response, token: string): void {
+  res.cookie(REFRESH_COOKIE_NAME, token, {
+    ...getRefreshCookieBaseOptions(),
     maxAge: 7 * 24 * 60 * 60 * 1000,
   });
 }
 
 function clearRefreshCookie(res: Response): void {
-  const config = getEnvConfig();
-  res.clearCookie(REFRESH_COOKIE_NAME, {
-    httpOnly: true,
-    secure: config.NODE_ENV === 'production',
-    sameSite: 'lax',
-    path: `${config.API_PREFIX}/${config.API_VERSION}/auth`,
-  });
+  res.clearCookie(REFRESH_COOKIE_NAME, getRefreshCookieBaseOptions());
 }
 
 export async function signupController(
