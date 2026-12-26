@@ -34,6 +34,8 @@ process.env.JWT_REFRESH_SECRET =
   process.env.JWT_REFRESH_SECRET ||
   'test-refresh-secret-key-at-least-32-characters-long';
 process.env.BCRYPT_ROUNDS = '4';
-delete process.env.RAZORPAY_KEY_ID;
+// Explicitly set to empty string (not delete) so `import 'dotenv/config'` in env.ts
+// never re-populates RAZORPAY_KEY_ID from local .env during Jest runs.
+process.env.RAZORPAY_KEY_ID = '';
 process.env.RAZORPAY_KEY_SECRET = 'test_razorpay_secret_key_123';
 process.env.RAZORPAY_WEBHOOK_SECRET = 'test_webhook_secret_123';

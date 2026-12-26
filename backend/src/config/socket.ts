@@ -1,6 +1,6 @@
 import { Server as HttpServer } from 'http';
 import { Server, Socket } from 'socket.io';
-import { getEnvConfig } from './env';
+import { getSocketCorsOrigins, isOriginAllowed } from './env';
 import { verifyAccessToken } from '../utils/jwt';
 import { prisma } from './database';
 
@@ -12,11 +12,13 @@ interface AuthenticatedSocket extends Socket {
 let io: Server | null = null;
 
 export function initializeSocket(server: HttpServer): Server {
-  const config = getEnvConfig();
+  const allowedOrigins = getSocketCorsOrigins();
 
   io = new Server(server, {
     cors: {
-      origin: config.SOCKET_CORS_ORIGIN,
+      origin: (origin, callback) => {
+        callback(null, isOriginAllowed(origin, allowedOrigins));
+      },
       methods: ['GET', 'POST'],
       credentials: true,
     },
@@ -85,6 +87,15 @@ export function getIO(): Server {
     throw new Error('Socket.IO not initialized. Call initializeSocket() first.');
   }
   return io;
+}
+
+export async function closeSocket(): Promise<void> {
+  if (!io) return;
+  const activeIo = io;
+  io = null;
+  await new Promise<void>((resolve) => {
+    activeIo.close(() => resolve());
+  });
 }
 
 // Helper functions for emitting events
