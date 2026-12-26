@@ -10,6 +10,29 @@ import {
   type ApiUser,
 } from '../lib/api';
 import { formatINR } from '../lib/pricing';
+import { isBookingEligibleForAdvancePayment } from '../lib/payment-flow';
+import { BookingPaymentPanel } from './booking/BookingPaymentPanel';
+
+export function getMyBookingPaymentPanelUiState(
+  booking: Pick<
+    ApiBooking,
+    'id' | 'bookingStatus' | 'paymentStatus' | 'advanceAmount'
+  >,
+  expandedBookingId: string | null
+) {
+  const isExpanded =
+    expandedBookingId === booking.id && booking.bookingStatus !== 'CANCELLED';
+  const eligible = isBookingEligibleForAdvancePayment(booking);
+  return {
+    showPanel: isExpanded,
+    showToggle: eligible || isExpanded,
+    toggleLabel: isExpanded
+      ? eligible
+        ? 'Hide Payment'
+        : 'Hide Confirmation'
+      : 'Pay Advance / Check Status',
+  };
+}
 
 interface AuthAndAccountModalProps {
   open: boolean;
@@ -40,6 +63,9 @@ export function AuthAndAccountModal({
 
   // Account data
   const [bookings, setBookings] = useState<ApiBooking[]>([]);
+  const [expandedPaymentBookingId, setExpandedPaymentBookingId] = useState<string | null>(
+    null
+  );
   const [addresses, setAddresses] = useState<ApiAddress[]>([]);
   const [newLabel, setNewLabel] = useState('Home');
   const [newAddress, setNewAddress] = useState('');
@@ -398,7 +424,12 @@ export function AuthAndAccountModal({
                     No bookings found yet. Configure your car and submit a booking below.
                   </p>
                 ) : (
-                  bookings.map((b) => (
+                  bookings.map((b) => {
+                    const paymentUi = getMyBookingPaymentPanelUiState(
+                      b,
+                      expandedPaymentBookingId
+                    );
+                    return (
                     <div
                       key={b.id}
                       className="p-4 rounded-lg bg-[#0B0B0B] border border-white/10 text-xs space-y-2"
@@ -420,22 +451,58 @@ export function AuthAndAccountModal({
                         {b.occasion} · {b.carType} · {b.bookingDate.slice(0, 10)} at{' '}
                         {b.bookingTime}
                       </div>
-                      <div className="flex items-center justify-between text-[#858585]">
+                      <div className="flex flex-wrap items-center justify-between gap-2 text-[#858585]">
                         <span>
                           Total: {formatINR(b.totalAmount)} · Advance: {formatINR(b.advanceAmount)}
                         </span>
-                        {['PENDING', 'CONFIRMED'].includes(b.bookingStatus) && (
-                          <button
-                            type="button"
-                            onClick={() => handleCancelBooking(b.id)}
-                            className="text-red-300 hover:underline cursor-pointer"
-                          >
-                            Cancel Booking
-                          </button>
-                        )}
+                        <div className="flex items-center gap-3">
+                          {paymentUi.showToggle && (
+                            <button
+                              type="button"
+                              onClick={() =>
+                                setExpandedPaymentBookingId((prev) =>
+                                  prev === b.id ? null : b.id
+                                )
+                              }
+                              className="text-[#C7A56B] hover:underline font-medium cursor-pointer"
+                            >
+                              {paymentUi.toggleLabel}
+                            </button>
+                          )}
+                          {['PENDING', 'CONFIRMED'].includes(b.bookingStatus) && (
+                            <button
+                              type="button"
+                              onClick={() => handleCancelBooking(b.id)}
+                              className="text-red-300 hover:underline cursor-pointer"
+                            >
+                              Cancel Booking
+                            </button>
+                          )}
+                        </div>
                       </div>
+                      {paymentUi.showPanel && (
+                        <div className="pt-2">
+                          <BookingPaymentPanel
+                            compact
+                            booking={b}
+                            customer={{
+                              fullName: user.fullName,
+                              email: user.email,
+                              phone: user.phone,
+                            }}
+                            onBookingUpdated={(updated) => {
+                              setBookings((prev) =>
+                                prev.map((item) =>
+                                  item.id === updated.id ? updated : item
+                                )
+                              );
+                            }}
+                          />
+                        </div>
+                      )}
                     </div>
-                  ))
+                    );
+                  })
                 )}
               </div>
             )}

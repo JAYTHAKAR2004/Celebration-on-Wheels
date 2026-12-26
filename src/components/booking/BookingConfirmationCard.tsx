@@ -1,15 +1,19 @@
 import { AlertTriangle, CalendarCheck2, PlusCircle } from 'lucide-react';
 import { formatOccasionLabel, formatVehicleLabel } from '../../lib/catalog';
+import type { PaymentCustomerPrefill } from '../../lib/payment-flow';
 import { formatINR } from '../../lib/pricing';
 import type { ApiBooking, ApiPricingBreakdown } from '../../types/api';
 import { SuccessBanner } from '../ui/AsyncState';
 import { BookingStatusBadge, PaymentStatusBadge } from '../ui/StatusBadge';
+import { BookingPaymentPanel } from './BookingPaymentPanel';
 
 interface BookingConfirmationCardProps {
   booking: ApiBooking;
   previousQuote: ApiPricingBreakdown | null;
   priceChanged: boolean;
   idempotencyReplayed: boolean;
+  customer?: PaymentCustomerPrefill;
+  onBookingUpdated?: (booking: ApiBooking) => void;
   onOpenAccount?: () => void;
   onBookAnother: () => void;
 }
@@ -19,6 +23,8 @@ export function BookingConfirmationCard({
   previousQuote,
   priceChanged,
   idempotencyReplayed,
+  customer,
+  onBookingUpdated,
   onOpenAccount,
   onBookAnother,
 }: BookingConfirmationCardProps) {
@@ -33,7 +39,7 @@ export function BookingConfirmationCard({
         description={
           idempotencyReplayed
             ? 'Your previous submission was already confirmed. Showing the authoritative booking record.'
-            : 'Your celebration slot has been reserved with server-verified pricing. Online payment checkout will be available in your account.'
+            : 'Your celebration slot has been reserved with server-verified pricing. Complete the 30% advance payment below to confirm your payment.'
         }
       />
 
@@ -118,6 +124,13 @@ export function BookingConfirmationCard({
           </p>
         </div>
       </div>
+
+      {/* Advance Payment Checkout Panel (hidden automatically for cancelled bookings) */}
+      <BookingPaymentPanel
+        booking={booking}
+        customer={customer}
+        onBookingUpdated={onBookingUpdated}
+      />
 
       {/* Next Actions */}
       <div className="flex flex-wrap items-center justify-between gap-3 pt-2">
