@@ -7,7 +7,7 @@ import {
   aggregateVerifiedPayments,
   computeBookingPaymentStatusFromPayments,
 } from '../../services/booking-lifecycle.service';
-import { NotFoundError, PaymentError } from '../../utils/errors';
+import { ConflictError, NotFoundError, PaymentError } from '../../utils/errors';
 import type {
   CreatePaymentOrderInput,
   VerifyPaymentInput,
@@ -61,6 +61,17 @@ export function isRazorpayConfigured(): boolean {
   );
 }
 
+export interface RazorpayOrderClient {
+  orders: {
+    create: (params: {
+      amount: number;
+      currency: string;
+      receipt: string;
+      notes: Record<string, string>;
+    }) => Promise<{ id: string }>;
+  };
+}
+
 function getRazorpayClient(): Razorpay | null {
   if (!isRazorpayConfigured()) return null;
   const config = getEnvConfig();
@@ -69,6 +80,45 @@ function getRazorpayClient(): Razorpay | null {
     key_secret: config.RAZORPAY_KEY_SECRET!,
   });
 }
+
+export const ORDER_GATEWAY_TIMEOUT_MS = 15_000;
+export const STALE_INFLIGHT_ORDER_TTL_MS = 2 * 60 * 1000;
+
+export const orderCreationTimingConfig = {
+  gatewayTimeoutMs: ORDER_GATEWAY_TIMEOUT_MS,
+  staleInFlightTtlMs: STALE_INFLIGHT_ORDER_TTL_MS,
+};
+
+export class OrderGatewayTimeoutError extends Error {
+  constructor(message = 'Razorpay order creation timed out') {
+    super(message);
+    this.name = 'OrderGatewayTimeoutError';
+  }
+}
+
+function withOrderTimeout<T>(promise: Promise<T>, timeoutMs: number): Promise<T> {
+  // Attach no-op catch so a late rejection after timeout never becomes an unhandled rejection
+  promise.catch(() => {});
+  let timer: NodeJS.Timeout | undefined;
+  const timeoutPromise = new Promise<never>((_resolve, reject) => {
+    timer = setTimeout(() => {
+      reject(
+        new OrderGatewayTimeoutError(
+          `Razorpay order creation timed out after ${timeoutMs}ms`
+        )
+      );
+    }, timeoutMs);
+    timer.unref?.();
+  });
+
+  return Promise.race([promise, timeoutPromise]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+export const razorpayOrderClientProvider = {
+  getClient: (): RazorpayOrderClient | null => getRazorpayClient(),
+};
 
 function buildUpiDeepLink(amount: number, bookingNumber: string): string {
   const config = getEnvConfig();
@@ -87,10 +137,10 @@ export async function createPaymentOrder(
   input: CreatePaymentOrderInput
 ) {
   // Validate test-mode safety before any DB mutation
-  const razorpay = getRazorpayClient();
+  const razorpay = razorpayOrderClientProvider.getClient();
 
-  // Phase 1: Lock parent Booking FOR UPDATE, enforce remaining unpaid balance, and reserve pending payment
-  const { booking, payment: reservedPayment } = await prisma.$transaction(
+  // Phase 1: Lock parent Booking FOR UPDATE, reuse eligible open Razorpay order or reserve pending payment
+  const { booking, payment: reservedPayment, reused } = await prisma.$transaction(
     async (tx) => {
       const bookingRows = await tx.$queryRaw<
         Array<{
@@ -127,13 +177,101 @@ export async function createPaymentOrder(
 
       const existingPayments = await tx.payment.findMany({
         where: { bookingId: lockedBooking.id },
-        select: {
-          amount: true,
-          status: true,
-          refundAmount: true,
-          verifiedAt: true,
-        },
+        orderBy: { createdAt: 'desc' },
       });
+
+      const nowMs = Date.now();
+
+      if (razorpay) {
+        // Recover genuinely abandoned in-flight Razorpay order reservations
+        // (gatewayOrderId === null AND mode === 'RAZORPAY_GATEWAY' AND older than staleInFlightTtlMs,
+        // which is conservatively 8x the 15s gateway timeout so active requests are never touched).
+        const staleInFlightIds = existingPayments
+          .filter((p) => {
+            const meta = p.metadata as Record<string, unknown> | null;
+            return (
+              meta?.mode === 'RAZORPAY_GATEWAY' &&
+              p.status === 'ADVANCE_PENDING' &&
+              p.gatewayOrderId === null &&
+              p.verifiedAt === null &&
+              p.refundAmount === 0 &&
+              nowMs - p.createdAt.getTime() >=
+                orderCreationTimingConfig.staleInFlightTtlMs
+            );
+          })
+          .map((p) => p.id);
+
+        if (staleInFlightIds.length > 0) {
+          await tx.payment.updateMany({
+            where: {
+              id: { in: staleInFlightIds },
+              status: 'ADVANCE_PENDING',
+              gatewayOrderId: null,
+            },
+            data: {
+              status: 'FAILED',
+              failureReason: 'Abandoned in-flight payment order creation timed out',
+            },
+          });
+
+          const staleSet = new Set(staleInFlightIds);
+          for (const p of existingPayments) {
+            if (staleSet.has(p.id)) {
+              p.status = 'FAILED';
+            }
+          }
+
+          const recomputedAfterRecovery =
+            computeBookingPaymentStatusFromPayments(
+              lockedBooking.totalAmount,
+              existingPayments
+            );
+          if (recomputedAfterRecovery !== lockedBooking.paymentStatus) {
+            await tx.booking.update({
+              where: { id: lockedBooking.id },
+              data: { paymentStatus: recomputedAfterRecovery },
+            });
+            lockedBooking.paymentStatus = recomputedAfterRecovery;
+          }
+        }
+
+        // Reuse an existing open Razorpay order for the exact booking, amount, and paymentMethod
+        const reusablePayment = existingPayments.find(
+          (p) =>
+            p.status === 'ADVANCE_PENDING' &&
+            p.amount === input.amount &&
+            p.paymentMethod === input.paymentMethod &&
+            typeof p.gatewayOrderId === 'string' &&
+            p.gatewayOrderId.trim().length > 0 &&
+            p.verifiedAt === null &&
+            p.refundAmount === 0
+        );
+
+        if (reusablePayment) {
+          return {
+            booking: lockedBooking,
+            payment: reusablePayment,
+            reused: true,
+          };
+        }
+
+        // Prevent concurrent duplicate reservations while another Razorpay order is still in flight
+        const inFlightOrder = existingPayments.find(
+          (p) =>
+            p.status === 'ADVANCE_PENDING' &&
+            p.amount === input.amount &&
+            p.paymentMethod === input.paymentMethod &&
+            p.gatewayOrderId === null &&
+            p.verifiedAt === null &&
+            p.refundAmount === 0
+        );
+
+        if (inFlightOrder) {
+          throw new ConflictError(
+            'A payment order for this booking and amount is already being created. Please retry shortly.'
+          );
+        }
+      }
 
       const { remainingRefundableAmount: verifiedNetPaid } =
         aggregateVerifiedPayments(existingPayments);
@@ -193,46 +331,76 @@ export async function createPaymentOrder(
         });
       }
 
-      return { booking: lockedBooking, payment: created };
+      return { booking: lockedBooking, payment: created, reused: false };
     }
   );
 
-  // Phase 2: Create Razorpay order outside the DB lock if gateway is configured
+  // Phase 2: Create Razorpay order outside the DB lock if gateway is configured and order was not reused
   let finalPayment = reservedPayment;
-  let gatewayOrderId: string | null = null;
+  let gatewayOrderId: string | null = reservedPayment.gatewayOrderId;
 
-  if (razorpay) {
+  if (razorpay && !reused) {
     try {
-      const order = await razorpay.orders.create({
-        amount: input.amount * 100, // INR -> paise
-        currency: 'INR',
-        receipt: booking.bookingNumber,
-        notes: {
-          bookingId: booking.id,
-          bookingNumber: booking.bookingNumber,
-          paymentId: reservedPayment.id,
-        },
-      });
+      const order = await withOrderTimeout(
+        razorpay.orders.create({
+          amount: input.amount * 100, // INR -> paise
+          currency: 'INR',
+          receipt: booking.bookingNumber,
+          notes: {
+            bookingId: booking.id,
+            bookingNumber: booking.bookingNumber,
+            paymentId: reservedPayment.id,
+          },
+        }),
+        orderCreationTimingConfig.gatewayTimeoutMs
+      );
       gatewayOrderId = order.id;
 
-      finalPayment = await prisma.payment.update({
-        where: { id: reservedPayment.id },
+      // Conditional update prevents a late gateway response from resurrecting a recovered/FAILED row
+      const updated = await prisma.payment.updateMany({
+        where: {
+          id: reservedPayment.id,
+          status: 'ADVANCE_PENDING',
+          gatewayOrderId: null,
+        },
         data: {
           gatewayOrderId,
           metadata: order as unknown as Prisma.InputJsonValue,
         },
       });
-    } catch {
-      // Release pending reservation cleanly if Razorpay order creation fails
+
+      if (updated.count === 0) {
+        throw new PaymentError(
+          'Payment order reservation expired before gateway response completed. Please retry.'
+        );
+      }
+
+      const refreshed = await prisma.payment.findUnique({
+        where: { id: reservedPayment.id },
+      });
+      if (refreshed) {
+        finalPayment = refreshed;
+      }
+    } catch (err) {
+      const isTimeout = err instanceof OrderGatewayTimeoutError;
+      const failureReason = isTimeout
+        ? 'Payment gateway timed out while creating order'
+        : 'Failed to create payment order at gateway';
+
+      // Release pending reservation cleanly if Razorpay order creation fails or times out
       await prisma.$transaction(async (tx) => {
         await tx.$queryRaw`
           SELECT "id" FROM "Booking" WHERE "id" = ${booking.id} FOR UPDATE;
         `;
-        await tx.payment.update({
-          where: { id: reservedPayment.id },
+        await tx.payment.updateMany({
+          where: {
+            id: reservedPayment.id,
+            status: 'ADVANCE_PENDING',
+            gatewayOrderId: null,
+          },
           data: {
             status: 'FAILED',
-            failureReason: 'Failed to create payment order at gateway',
+            failureReason,
           },
         });
         const allPayments = await tx.payment.findMany({
@@ -255,7 +423,9 @@ export async function createPaymentOrder(
       });
 
       throw new PaymentError(
-        'Unable to create payment order with payment gateway. Please try again.'
+        isTimeout
+          ? 'Payment gateway timed out while creating order. Please retry.'
+          : 'Unable to create payment order with payment gateway. Please try again.'
       );
     }
   }

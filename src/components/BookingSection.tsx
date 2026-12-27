@@ -623,6 +623,20 @@ export function BookingSection({
                   previousQuote={confirmedBooking.previousQuote}
                   priceChanged={confirmedBooking.priceChanged}
                   idempotencyReplayed={confirmedBooking.idempotencyReplayed}
+                  customer={
+                    authUser
+                      ? {
+                          fullName: authUser.fullName,
+                          email: authUser.email,
+                          phone: authUser.phone,
+                        }
+                      : undefined
+                  }
+                  onBookingUpdated={(updated) =>
+                    setConfirmedBooking((prev) =>
+                      prev ? { ...prev, booking: updated } : prev
+                    )
+                  }
                   onOpenAccount={onOpenAccount}
                   onBookAnother={handleBookAnother}
                 />
